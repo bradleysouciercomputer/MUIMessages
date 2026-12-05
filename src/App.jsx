@@ -95,10 +95,12 @@ function AuthScreen() {
     setBusy(true);
     try {
       if (isSignUp) {
+        const confirmationRedirect = new URL(import.meta.env.BASE_URL, window.location.origin).toString();
         const { data, error: signUpError } = await supabase.auth.signUp({
           email: cleanEmail,
           password,
           options: {
+            emailRedirectTo: confirmationRedirect,
             data: {
               username: cleanUsername,
               display_name: cleanDisplayName
@@ -736,14 +738,15 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setProfileLoading(Boolean(nextSession?.user?.id));
+      // Token refreshes keep the same user ID and must not send the whole app
+      // back into profile-loading state. The profile effect below runs when
+      // the signed-in user actually changes.
       setSession(nextSession);
     });
 
     supabase.auth.getSession().then(({ data, error }) => {
       if (!active) return;
       if (error) setProfileError(error.message);
-      setProfileLoading(Boolean(data.session?.user?.id));
       setSession(data.session);
       setInitializing(false);
     });
