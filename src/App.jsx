@@ -364,6 +364,7 @@ function Messages({ profile, onSignOut }) {
     }
 
     setMessages([]);
+    setDraft("");
     setLoadingMessages(true);
     supabase
       .from("messages")
@@ -405,7 +406,7 @@ function Messages({ profile, onSignOut }) {
                 ? current
                 : [...current, incoming]
             );
-          } else if (!conversations.some((item) => item.id === incoming.conversation_id)) {
+          } else {
             refreshConversations().catch((error) => setPageError(error.message));
           }
         }
@@ -415,7 +416,7 @@ function Messages({ profile, onSignOut }) {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [profile.id, selectedId, conversations, refreshConversations]);
+  }, [profile.id, selectedId, refreshConversations]);
 
   useEffect(() => {
     endOfMessagesRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -526,7 +527,7 @@ function Messages({ profile, onSignOut }) {
               <Typography variant="body2">{profile.display_name}</Typography>
               <Typography variant="caption" color="text.secondary">@{profile.username}</Typography>
             </Box>
-            <Button color="inherit" size="small" startIcon={<LogoutIcon />} onClick={onSignOut}>
+            <Button color="inherit" size="small" startIcon={<LogoutIcon />} aria-label="Sign out" onClick={onSignOut}>
               <Box sx={{ display: { xs: "none", sm: "inline" } }}>Sign out</Box>
             </Button>
           </Stack>
@@ -729,18 +730,20 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
-  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileLoading, setProfileLoading] = useState(true);
   const [profileError, setProfileError] = useState("");
 
   useEffect(() => {
     let active = true;
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setProfileLoading(Boolean(nextSession?.user?.id));
       setSession(nextSession);
     });
 
     supabase.auth.getSession().then(({ data, error }) => {
       if (!active) return;
       if (error) setProfileError(error.message);
+      setProfileLoading(Boolean(data.session?.user?.id));
       setSession(data.session);
       setInitializing(false);
     });
