@@ -26,7 +26,7 @@ The browser app uses only the Supabase publishable key. Never put a Supabase sec
 
 ## Supabase
 
-In the Supabase dashboard, open Authentication > URL Configuration and set the Site URL to `https://bradleysouciercomputer.github.io/MUIMessages/`. This is the default destination for email confirmation and password-reset links. Add the same exact URL to Redirect URLs if you later configure explicit redirect targets.
+In the Supabase dashboard, open Authentication > URL Configuration. Set the Site URL to `https://bradleysouciercomputer.github.io/MUIMessages/` and add that exact URL (including the trailing slash) to Redirect URLs. New account confirmation requests explicitly use this project-page URL, and Supabase only honors it when it is on the Redirect URLs allow list.
 
 The SQL in supabase/schema.sql is the schema applied to the MUIMessages Supabase project. It creates profiles, one-to-one conversations, and messages, enables row-level security on every exposed table, and enables Realtime for messages.
 
