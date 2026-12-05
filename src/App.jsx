@@ -1,0 +1,812 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Alert,
+  Avatar,
+  Box,
+  Button,
+  CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Divider,
+  IconButton,
+  List,
+  ListItemAvatar,
+  ListItemButton,
+  ListItemText,
+  Paper,
+  Stack,
+  TextField,
+  Toolbar,
+  Typography
+} from "@mui/material";
+import AddIcon from "@mui/icons-material/Add";
+import ArrowBackIcon from "@mui/icons-material/ArrowBack";
+import ForumOutlinedIcon from "@mui/icons-material/ForumOutlined";
+import LogoutIcon from "@mui/icons-material/Logout";
+import SendIcon from "@mui/icons-material/Send";
+import { supabase } from "./supabase";
+
+function initials(value) {
+  return (value || "?")
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part[0] || "")
+    .join("")
+    .toUpperCase();
+}
+
+function formatMessageTime(value) {
+  const date = new Date(value);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  return sameDay
+    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : date.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function AuthScreen() {
+  const [mode, setMode] = useState("signin");
+  const [displayName, setDisplayName] = useState("");
+  const [username, setUsername] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  const isSignUp = mode === "signup";
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    setError("");
+    setSuccess("");
+
+    const cleanEmail = email.trim();
+    const cleanUsername = username.trim().toLowerCase();
+    const cleanDisplayName = displayName.trim();
+
+    if (!cleanEmail || !password) {
+      setError("Enter your email and password.");
+      return;
+    }
+
+    if (isSignUp) {
+      if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
+        setError("Usernames must be 3–24 characters and use only letters, numbers, or underscores.");
+        return;
+      }
+      if (!cleanDisplayName || cleanDisplayName.length > 40) {
+        setError("Enter a display name (up to 40 characters).");
+        return;
+      }
+      if (password.length < 8) {
+        setError("Use a password with at least 8 characters.");
+        return;
+      }
+    }
+
+    setBusy(true);
+    try {
+      if (isSignUp) {
+        const { data, error: signUpError } = await supabase.auth.signUp({
+          email: cleanEmail,
+          password,
+          options: {
+            data: {
+              username: cleanUsername,
+              display_name: cleanDisplayName
+            }
+          }
+        });
+        if (signUpError) throw signUpError;
+
+        if (data.session) {
+          setSuccess("Your account is ready.");
+        } else {
+          setSuccess("Account created. Check your email to confirm it, then sign in.");
+          setMode("signin");
+          setPassword("");
+        }
+      } else {
+        const { error: signInError } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password
+        });
+        if (signInError) throw signInError;
+      }
+    } catch (submitError) {
+      setError(submitError.message || "Something went wrong. Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function changeMode(nextMode) {
+    setMode(nextMode);
+    setError("");
+    setSuccess("");
+  }
+
+  return (
+    <Box className="auth-screen">
+      <Paper variant="outlined" className="auth-paper">
+        <Stack spacing={2.5}>
+          <Stack spacing={1} alignItems="center">
+            <Avatar sx={{ width: 48, height: 48 }}>
+              <ForumOutlinedIcon />
+            </Avatar>
+            <Typography variant="h5" component="h1">
+              MUI Messages
+            </Typography>
+            <Typography color="text.secondary" textAlign="center">
+              {isSignUp ? "Create an account to get started." : "Sign in to your account."}
+            </Typography>
+          </Stack>
+
+          {error && <Alert severity="error">{error}</Alert>}
+          {success && <Alert severity="success">{success}</Alert>}
+
+          <Box component="form" onSubmit={handleSubmit}>
+            <Stack spacing={2}>
+              {isSignUp && (
+                <>
+                  <TextField
+                    label="Display name"
+                    value={displayName}
+                    onChange={(event) => setDisplayName(event.target.value)}
+                    autoComplete="name"
+                    required
+                    fullWidth
+                    inputProps={{ maxLength: 40 }}
+                  />
+                  <TextField
+                    label="Username"
+                    value={username}
+                    onChange={(event) => setUsername(event.target.value)}
+                    autoComplete="username"
+                    helperText="3–24 characters: letters, numbers, and underscores."
+                    required
+                    fullWidth
+                    inputProps={{ maxLength: 24 }}
+                  />
+                </>
+              )}
+              <TextField
+                label="Email"
+                type="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                autoComplete="email"
+                required
+                fullWidth
+              />
+              <TextField
+                label="Password"
+                type="password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                autoComplete={isSignUp ? "new-password" : "current-password"}
+                required
+                fullWidth
+              />
+              <Button type="submit" variant="contained" size="large" disabled={busy}>
+                {busy ? "Please wait…" : isSignUp ? "Create account" : "Sign in"}
+              </Button>
+            </Stack>
+          </Box>
+
+          <Divider />
+          <Typography textAlign="center" variant="body2" color="text.secondary">
+            {isSignUp ? "Already have an account?" : "New here?"}{" "}
+            <Button
+              size="small"
+              onClick={() => changeMode(isSignUp ? "signin" : "signup")}
+              sx={{ minWidth: 0, verticalAlign: "baseline" }}
+            >
+              {isSignUp ? "Sign in" : "Create an account"}
+            </Button>
+          </Typography>
+        </Stack>
+      </Paper>
+    </Box>
+  );
+}
+
+function NewMessageDialog({ open, onClose, onStart }) {
+  const [username, setUsername] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) {
+      setUsername("");
+      setError("");
+      setBusy(false);
+    }
+  }, [open]);
+
+  async function submit(event) {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      await onStart(username);
+    } catch (startError) {
+      setError(startError.message || "Could not start the conversation.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onClose={onClose} fullWidth maxWidth="xs">
+      <Box component="form" onSubmit={submit}>
+        <DialogTitle>New message</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2} sx={{ pt: 1 }}>
+            <Typography variant="body2" color="text.secondary">
+              Enter someone's username to start a private conversation.
+            </Typography>
+            {error && <Alert severity="error">{error}</Alert>}
+            <TextField
+              autoFocus
+              label="Username"
+              placeholder="username"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              fullWidth
+              required
+            />
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button type="submit" variant="contained" disabled={busy || !username.trim()}>
+            {busy ? "Starting…" : "Start chat"}
+          </Button>
+        </DialogActions>
+      </Box>
+    </Dialog>
+  );
+}
+
+function Messages({ profile, onSignOut }) {
+  const [conversations, setConversations] = useState([]);
+  const [lastMessages, setLastMessages] = useState({});
+  const [selectedId, setSelectedId] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [draft, setDraft] = useState("");
+  const [loadingConversations, setLoadingConversations] = useState(true);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [newMessageOpen, setNewMessageOpen] = useState(false);
+  const [pageError, setPageError] = useState("");
+  const endOfMessagesRef = useRef(null);
+
+  const refreshConversations = useCallback(async () => {
+    setPageError("");
+    const { data: rows, error: conversationError } = await supabase
+      .from("conversations")
+      .select("id, user_a, user_b, created_at")
+      .or("user_a.eq." + profile.id + ",user_b.eq." + profile.id)
+      .order("created_at", { ascending: false });
+
+    if (conversationError) throw conversationError;
+
+    if (!rows || rows.length === 0) {
+      setConversations([]);
+      setLastMessages({});
+      setLoadingConversations(false);
+      return;
+    }
+
+    const otherIds = [...new Set(rows.map((row) => row.user_a === profile.id ? row.user_b : row.user_a))];
+    const conversationIds = rows.map((row) => row.id);
+
+    const [profileResult, messageResult] = await Promise.all([
+      supabase.from("profiles").select("id, username, display_name").in("id", otherIds),
+      supabase
+        .from("messages")
+        .select("id, conversation_id, sender_id, body, created_at")
+        .in("conversation_id", conversationIds)
+        .order("created_at", { ascending: false })
+        .limit(500)
+    ]);
+
+    if (profileResult.error) throw profileResult.error;
+    if (messageResult.error) throw messageResult.error;
+
+    const profileById = new Map((profileResult.data || []).map((item) => [item.id, item]));
+    const latestByConversation = {};
+    for (const message of messageResult.data || []) {
+      if (!latestByConversation[message.conversation_id]) {
+        latestByConversation[message.conversation_id] = message;
+      }
+    }
+
+    setConversations(rows.map((row) => {
+      const otherId = row.user_a === profile.id ? row.user_b : row.user_a;
+      return { ...row, peer: profileById.get(otherId) || null };
+    }));
+    setLastMessages(latestByConversation);
+    setLoadingConversations(false);
+  }, [profile.id]);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingConversations(true);
+    refreshConversations().catch((error) => {
+      if (active) {
+        setPageError(error.message || "Could not load your conversations.");
+        setLoadingConversations(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshConversations]);
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedId) {
+      setMessages([]);
+      setLoadingMessages(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setMessages([]);
+    setLoadingMessages(true);
+    supabase
+      .from("messages")
+      .select("id, conversation_id, sender_id, body, created_at")
+      .eq("conversation_id", selectedId)
+      .order("created_at", { ascending: true })
+      .limit(500)
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) {
+          setPageError(error.message);
+        } else {
+          setMessages(data || []);
+        }
+        setLoadingMessages(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedId]);
+
+  useEffect(() => {
+    const channel = supabase
+      .channel("messages-for-" + profile.id)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "messages" },
+        (payload) => {
+          const incoming = payload.new;
+          setLastMessages((current) => ({
+            ...current,
+            [incoming.conversation_id]: incoming
+          }));
+
+          if (incoming.conversation_id === selectedId) {
+            setMessages((current) =>
+              current.some((item) => item.id === incoming.id)
+                ? current
+                : [...current, incoming]
+            );
+          } else if (!conversations.some((item) => item.id === incoming.conversation_id)) {
+            refreshConversations().catch((error) => setPageError(error.message));
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [profile.id, selectedId, conversations, refreshConversations]);
+
+  useEffect(() => {
+    endOfMessagesRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages]);
+
+  const sortedConversations = useMemo(() => {
+    return [...conversations].sort((first, second) => {
+      const firstTime = lastMessages[first.id]?.created_at || first.created_at;
+      const secondTime = lastMessages[second.id]?.created_at || second.created_at;
+      return new Date(secondTime).getTime() - new Date(firstTime).getTime();
+    });
+  }, [conversations, lastMessages]);
+
+  const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
+
+  async function startConversation(rawUsername) {
+    const cleanUsername = rawUsername.trim().replace(/^@/, "").toLowerCase();
+    if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
+      throw new Error("Enter a valid username.");
+    }
+
+    const { data: target, error: profileError } = await supabase
+      .from("profiles")
+      .select("id, username, display_name")
+      .eq("username", cleanUsername)
+      .maybeSingle();
+
+    if (profileError) throw profileError;
+    if (!target) throw new Error("We couldn't find that username.");
+    if (target.id === profile.id) throw new Error("You can't start a conversation with yourself.");
+
+    const [userA, userB] = [profile.id, target.id].sort();
+    const findExisting = () => supabase
+      .from("conversations")
+      .select("id, user_a, user_b, created_at")
+      .eq("user_a", userA)
+      .eq("user_b", userB)
+      .maybeSingle();
+
+    const existingResult = await findExisting();
+    if (existingResult.error) throw existingResult.error;
+
+    let conversation = existingResult.data;
+    if (!conversation) {
+      const createResult = await supabase
+        .from("conversations")
+        .insert({ user_a: userA, user_b: userB })
+        .select("id, user_a, user_b, created_at")
+        .single();
+
+      if (createResult.error) {
+        if (createResult.error.code !== "23505") throw createResult.error;
+        const retryResult = await findExisting();
+        if (retryResult.error || !retryResult.data) {
+          throw retryResult.error || createResult.error;
+        }
+        conversation = retryResult.data;
+      } else {
+        conversation = createResult.data;
+      }
+    }
+
+    await refreshConversations();
+    setSelectedId(conversation.id);
+    setNewMessageOpen(false);
+  }
+
+  async function sendMessage(event) {
+    event.preventDefault();
+    const body = draft.trim();
+    if (!body || !selectedId || sending) return;
+
+    setSending(true);
+    setPageError("");
+    const { data, error } = await supabase
+      .from("messages")
+      .insert({
+        conversation_id: selectedId,
+        sender_id: profile.id,
+        body
+      })
+      .select("id, conversation_id, sender_id, body, created_at")
+      .single();
+
+    if (error) {
+      setPageError(error.message || "Your message couldn't be sent.");
+    } else {
+      setDraft("");
+      setMessages((current) =>
+        current.some((item) => item.id === data.id) ? current : [...current, data]
+      );
+      setLastMessages((current) => ({ ...current, [selectedId]: data }));
+    }
+    setSending(false);
+  }
+
+  return (
+    <Box className="app-shell">
+      <Box className="app-toolbar">
+        <Toolbar disableGutters sx={{ minHeight: 64 }}>
+          <ForumOutlinedIcon color="primary" sx={{ mr: 1.5 }} />
+          <Typography variant="h6" component="div" sx={{ flexGrow: 1 }}>
+            MUI Messages
+          </Typography>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <Avatar sx={{ width: 32, height: 32 }}>{initials(profile.display_name)}</Avatar>
+            <Box sx={{ display: { xs: "none", sm: "block" } }}>
+              <Typography variant="body2">{profile.display_name}</Typography>
+              <Typography variant="caption" color="text.secondary">@{profile.username}</Typography>
+            </Box>
+            <Button color="inherit" size="small" startIcon={<LogoutIcon />} onClick={onSignOut}>
+              <Box sx={{ display: { xs: "none", sm: "inline" } }}>Sign out</Box>
+            </Button>
+          </Stack>
+        </Toolbar>
+      </Box>
+
+      {pageError && (
+        <Box className="page-alert">
+          <Alert severity="error" onClose={() => setPageError("")}>{pageError}</Alert>
+        </Box>
+      )}
+
+      <Paper variant="outlined" className="workspace">
+        <Box
+          className="conversation-sidebar"
+          sx={{ display: { xs: selectedId ? "none" : "flex", md: "flex" } }}
+        >
+          <Box sx={{ px: 2, py: 2, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <Typography variant="h6">Messages</Typography>
+            <Button size="small" startIcon={<AddIcon />} onClick={() => setNewMessageOpen(true)}>
+              New
+            </Button>
+          </Box>
+          <Divider />
+          <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+            {loadingConversations ? (
+              <Box sx={{ display: "flex", justifyContent: "center", p: 4 }}>
+                <CircularProgress size={24} />
+              </Box>
+            ) : sortedConversations.length === 0 ? (
+              <Stack spacing={1} alignItems="center" sx={{ px: 3, py: 5 }}>
+                <Typography color="text.secondary" textAlign="center">
+                  No conversations yet.
+                </Typography>
+                <Button size="small" onClick={() => setNewMessageOpen(true)}>
+                  Start a message
+                </Button>
+              </Stack>
+            ) : (
+              <List disablePadding>
+                {sortedConversations.map((conversation) => {
+                  const peer = conversation.peer;
+                  const lastMessage = lastMessages[conversation.id];
+                  return (
+                    <ListItemButton
+                      key={conversation.id}
+                      selected={conversation.id === selectedId}
+                      onClick={() => setSelectedId(conversation.id)}
+                      sx={{ px: 2, py: 1.5, alignItems: "flex-start" }}
+                    >
+                      <ListItemAvatar sx={{ minWidth: 48 }}>
+                        <Avatar>{initials(peer?.display_name || peer?.username)}</Avatar>
+                      </ListItemAvatar>
+                      <ListItemText
+                        primary={peer?.display_name || "Unknown user"}
+                        secondary={
+                          lastMessage
+                            ? (lastMessage.sender_id === profile.id ? "You: " : "") + lastMessage.body
+                            : peer ? "@" + peer.username : "Conversation"
+                        }
+                        primaryTypographyProps={{ noWrap: true }}
+                        secondaryTypographyProps={{ noWrap: true }}
+                      />
+                    </ListItemButton>
+                  );
+                })}
+              </List>
+            )}
+          </Box>
+        </Box>
+
+        <Divider orientation="vertical" flexItem sx={{ display: { xs: "none", md: "block" } }} />
+
+        <Box
+          className="chat-panel"
+          sx={{ display: { xs: selectedId ? "flex" : "none", md: "flex" } }}
+        >
+          {selectedConversation ? (
+            <>
+              <Box sx={{ px: 2, py: 1.5, display: "flex", alignItems: "center", gap: 1.5 }}>
+                <IconButton
+                  aria-label="Back to conversations"
+                  onClick={() => setSelectedId(null)}
+                  sx={{ display: { xs: "inline-flex", md: "none" } }}
+                >
+                  <ArrowBackIcon />
+                </IconButton>
+                <Avatar>{initials(selectedConversation.peer?.display_name)}</Avatar>
+                <Box>
+                  <Typography variant="subtitle1">
+                    {selectedConversation.peer?.display_name || "Unknown user"}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    @{selectedConversation.peer?.username || "unknown"}
+                  </Typography>
+                </Box>
+              </Box>
+              <Divider />
+              <Box className="message-list">
+                {loadingMessages ? (
+                  <Box sx={{ display: "grid", placeItems: "center", flex: 1 }}>
+                    <CircularProgress size={24} />
+                  </Box>
+                ) : messages.length === 0 ? (
+                  <Box sx={{ display: "grid", placeItems: "center", flex: 1, px: 3 }}>
+                    <Stack spacing={1} alignItems="center">
+                      <Typography variant="h6">Say hello</Typography>
+                      <Typography color="text.secondary" textAlign="center">
+                        This is the beginning of your conversation.
+                      </Typography>
+                    </Stack>
+                  </Box>
+                ) : (
+                  messages.map((message) => {
+                    const ownMessage = message.sender_id === profile.id;
+                    return (
+                      <Box
+                        key={message.id}
+                        sx={{
+                          display: "flex",
+                          justifyContent: ownMessage ? "flex-end" : "flex-start",
+                          width: "100%"
+                        }}
+                      >
+                        <Paper
+                          elevation={0}
+                          sx={{
+                            maxWidth: "min(78%, 560px)",
+                            px: 1.75,
+                            py: 1,
+                            bgcolor: ownMessage ? "primary.main" : "action.hover",
+                            color: ownMessage ? "primary.contrastText" : "text.primary",
+                            overflowWrap: "anywhere"
+                          }}
+                        >
+                          <Typography variant="body1" sx={{ whiteSpace: "pre-wrap" }}>
+                            {message.body}
+                          </Typography>
+                          <Typography
+                            variant="caption"
+                            sx={{ display: "block", textAlign: "right", opacity: 0.75, mt: 0.25 }}
+                          >
+                            {formatMessageTime(message.created_at)}
+                          </Typography>
+                        </Paper>
+                      </Box>
+                    );
+                  })
+                )}
+                <div ref={endOfMessagesRef} />
+              </Box>
+
+              <Divider />
+              <Box component="form" onSubmit={sendMessage} sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}>
+                <TextField
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  placeholder="Write a message"
+                  multiline
+                  maxRows={4}
+                  fullWidth
+                  size="small"
+                  inputProps={{ maxLength: 4000 }}
+                />
+                <IconButton
+                  color="primary"
+                  type="submit"
+                  aria-label="Send message"
+                  disabled={!draft.trim() || sending}
+                >
+                  {sending ? <CircularProgress size={22} /> : <SendIcon />}
+                </IconButton>
+              </Box>
+            </>
+          ) : (
+            <Stack spacing={1} alignItems="center" justifyContent="center" sx={{ flex: 1, p: 3 }}>
+              <ForumOutlinedIcon color="disabled" sx={{ fontSize: 44 }} />
+              <Typography variant="h6">Your messages</Typography>
+              <Typography color="text.secondary" textAlign="center">
+                Choose a conversation or start a new one.
+              </Typography>
+              <Button variant="contained" startIcon={<AddIcon />} onClick={() => setNewMessageOpen(true)}>
+                New message
+              </Button>
+            </Stack>
+          )}
+        </Box>
+      </Paper>
+
+      <NewMessageDialog
+        open={newMessageOpen}
+        onClose={() => setNewMessageOpen(false)}
+        onStart={startConversation}
+      />
+    </Box>
+  );
+}
+
+export default function App() {
+  const [session, setSession] = useState(null);
+  const [profile, setProfile] = useState(null);
+  const [initializing, setInitializing] = useState(true);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileError, setProfileError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+    });
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) setProfileError(error.message);
+      setSession(data.session);
+      setInitializing(false);
+    });
+
+    return () => {
+      active = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!session?.user?.id) {
+      setProfile(null);
+      setProfileLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setProfileLoading(true);
+    setProfileError("");
+    supabase
+      .from("profiles")
+      .select("id, username, display_name")
+      .eq("id", session.user.id)
+      .single()
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) setProfileError(error.message);
+        setProfile(data || null);
+        setProfileLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [session?.user?.id]);
+
+  async function signOut() {
+    const { error } = await supabase.auth.signOut();
+    if (error) setProfileError(error.message);
+  }
+
+  if (initializing || (session && profileLoading)) {
+    return (
+      <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center" }}>
+        <CircularProgress />
+      </Box>
+    );
+  }
+
+  if (!session) return <AuthScreen />;
+
+  if (!profile) {
+    return (
+      <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center", p: 2 }}>
+        <Stack spacing={2} sx={{ width: "100%", maxWidth: 440 }}>
+          <Alert severity="error">
+            {profileError || "Your profile could not be loaded. Please sign out and try again."}
+          </Alert>
+          <Button variant="contained" onClick={signOut}>Sign out</Button>
+        </Stack>
+      </Box>
+    );
+  }
+
+  return <Messages profile={profile} onSignOut={signOut} />;
+}
