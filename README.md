@@ -14,7 +14,7 @@ No groups, attachments, reactions, read receipts, or extra settings yet.
 
 ## Local development
 
-Use Node.js 22 or newer.
+Use Node.js 22.12 or newer.
 
 1. Install the pinned dependencies with npm.
 2. Run the development server with npm run dev.
@@ -25,6 +25,8 @@ The Supabase URL and publishable key are configured in src/supabase.js. Optional
 The browser app uses only the Supabase publishable key. Never put a Supabase secret or service-role key in this repository.
 
 ## Supabase
+
+In the Supabase dashboard, open Authentication > URL Configuration and set the Site URL to `https://bradleysouciercomputer.github.io/MUIMessages/`. This is the default destination for email confirmation and password-reset links. Add the same exact URL to Redirect URLs if you later configure explicit redirect targets.
 
 The SQL in supabase/schema.sql is the schema applied to the MUIMessages Supabase project. It creates profiles, one-to-one conversations, and messages, enables row-level security on every exposed table, and enables Realtime for messages.
 
