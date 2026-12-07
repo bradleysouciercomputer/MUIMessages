@@ -119,23 +119,22 @@ function ColorModeButton({ colorMode, onToggleColorMode }) {
         component="span"
         sx={{
           display: "inline-flex",
-          flex: "0 0 36px",
-          width: 36,
-          height: 36
+          flex: "0 0 42px",
+          width: 42,
+          height: 42
         }}
       >
         <IconButton
-          size="small"
           color="inherit"
           aria-label={label}
           onClick={onToggleColorMode}
           sx={{
-            width: 36,
-            height: 36,
-            minWidth: 36,
-            minHeight: 36,
-            flex: "0 0 36px",
-            p: 0.75,
+            width: 42,
+            height: 42,
+            minWidth: 42,
+            minHeight: 42,
+            flex: "0 0 42px",
+            p: 1,
             borderRadius: "50%"
           }}
         >
