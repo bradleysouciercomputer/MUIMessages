@@ -1564,7 +1564,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       const { error } = await supabase.functions.invoke("delete-account", {
         body: { confirmation }
       });
-      if (error) throw error;
+      if (error) {
+        let message = error.message || "Your account could not be deleted.";
+        try {
+          if (error.context && typeof error.context.clone === "function") {
+            const responseBody = await error.context.clone().json();
+            if (typeof responseBody?.error === "string") message = responseBody.error;
+          }
+        } catch {
+          // Keep the SDK's message when the response body isn't JSON.
+        }
+        throw new Error(message);
+      }
 
       // The Auth user has been permanently removed on the server. Clear only
       // this browser's local session so the app returns to the sign-in screen.
@@ -1721,7 +1732,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   <span>
                     <IconButton
                       aria-label="Conversation options"
-                      disabled={loadingBlocks}
+                      disabled={loadingBlocks || peerAccountDeleted}
                       onClick={(event) => setBlockMenuAnchor(event.currentTarget)}
                     >
                       <MoreVertIcon />
