@@ -846,7 +846,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const conversationBlocked = blockedByMe || blockedByPeer;
   const peerAccountDeleted = Boolean(selectedPeer?.is_deleted);
   const conversationUnavailable = conversationBlocked || peerAccountDeleted;
-  const presencePeerKey = useMemo(() => {
+  const presenceConversationKey = useMemo(() => {
     const blockedPeerIds = new Set(
       userBlocks.flatMap((block) => (
         block.blocker_id === profile.id
@@ -857,13 +857,14 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       ))
     );
 
-    return [...new Set(conversations
+    return conversations
       .filter((conversation) =>
+        conversation.id &&
         conversation.peer?.id &&
         !conversation.peer.is_deleted &&
         !blockedPeerIds.has(conversation.peer.id)
       )
-      .map((conversation) => conversation.peer.id))]
+      .map((conversation) => conversation.id + ":" + conversation.peer.id)
       .sort()
       .join("|");
   }, [conversations, userBlocks, profile.id]);
@@ -1021,34 +1022,21 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
   useEffect(() => {
     let active = true;
-    const channel = supabase.channel("user-status:" + profile.id, {
-      config: { private: true }
-    });
-
-    channel.subscribe(async (status) => {
-      if (!active || status !== "SUBSCRIBED") return;
-      try {
-        await channel.track({ user_id: profile.id, online: true });
-      } catch {
-        // Presence is supplementary; a status-channel failure should not interrupt messaging.
-      }
-    });
-
-    return () => {
-      active = false;
-      supabase.removeChannel(channel);
-    };
-  }, [profile.id]);
-
-  useEffect(() => {
-    let active = true;
     const channels = [];
-    const peerIds = presencePeerKey ? presencePeerKey.split("|") : [];
+    const conversationsToWatch = presenceConversationKey
+      ? presenceConversationKey.split("|").map((entry) => {
+          const separator = entry.indexOf(":");
+          return {
+            conversationId: entry.slice(0, separator),
+            peerId: entry.slice(separator + 1)
+          };
+        })
+      : [];
 
     setOnlineUsers({});
 
-    for (const peerId of peerIds) {
-      const channel = supabase.channel("user-status:" + peerId, {
+    for (const { conversationId, peerId } of conversationsToWatch) {
+      const channel = supabase.channel("conversation:" + conversationId, {
         config: { private: true }
       });
 
@@ -1070,10 +1058,27 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         .on("presence", { event: "sync" }, syncOnlineStatus)
         .on("presence", { event: "join" }, syncOnlineStatus)
         .on("presence", { event: "leave" }, syncOnlineStatus)
-        .subscribe((status) => {
+        .subscribe(async (status) => {
           if (!active) return;
           if (status === "SUBSCRIBED") {
-            syncOnlineStatus();
+            try {
+              // Use the same conversation-scoped Presence channel and RLS rules
+              // as typing. The online field stays true when typing changes.
+              await channel.track({
+                user_id: profile.id,
+                online: true,
+                typing: false
+              });
+              syncOnlineStatus();
+            } catch {
+              if (active) {
+                setOnlineUsers((current) => (
+                  current[peerId]
+                    ? { ...current, [peerId]: false }
+                    : current
+                ));
+              }
+            }
           } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
             setOnlineUsers((current) => (
               current[peerId]
@@ -1091,7 +1096,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       channels.forEach((channel) => supabase.removeChannel(channel));
       setOnlineUsers({});
     };
-  }, [profile.id, presencePeerKey]);
+  }, [profile.id, presenceConversationKey]);
 
   useEffect(() => {
     let active = true;
@@ -1344,7 +1349,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         if (!active) return;
         if (status === "SUBSCRIBED") {
           try {
-            await channel.track({ user_id: profile.id, typing: false });
+            await channel.track({ user_id: profile.id, online: true, typing: false });
             if (active) setTypingReady(true);
           } catch (trackError) {
             if (active) setPageError(trackError.message || "Typing indicators could not start.");
@@ -1381,7 +1386,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     if (!draft.trim()) {
       if (typingActiveRef.current) {
         typingActiveRef.current = false;
-        channel.track({ user_id: profile.id, typing: false }).catch((error) => {
+        channel.track({ user_id: profile.id, online: true, typing: false }).catch((error) => {
           setPageError(error.message || "Typing status could not be updated.");
         });
       }
@@ -1390,7 +1395,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     if (!typingActiveRef.current) {
       typingActiveRef.current = true;
-      channel.track({ user_id: profile.id, typing: true }).catch((error) => {
+      channel.track({ user_id: profile.id, online: true, typing: true }).catch((error) => {
         setPageError(error.message || "Typing status could not be updated.");
       });
     }
@@ -1398,7 +1403,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     const timer = setTimeout(() => {
       typingActiveRef.current = false;
       typingStopTimerRef.current = null;
-      channel.track({ user_id: profile.id, typing: false }).catch((error) => {
+      channel.track({ user_id: profile.id, online: true, typing: false }).catch((error) => {
         setPageError(error.message || "Typing status could not be updated.");
       });
     }, 1400);
