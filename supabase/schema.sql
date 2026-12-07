@@ -109,3 +109,128 @@ begin
   end if;
 end;
 $$;
+
+
+-- Typing indicators and read receipts.
+-- Read state is stored once per participant per conversation.
+create table if not exists public.conversation_reads (
+  conversation_id uuid not null references public.conversations(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  last_read_at timestamptz not null default now(),
+  primary key (conversation_id, user_id)
+);
+
+alter table public.conversation_reads enable row level security;
+
+grant select, insert, update on public.conversation_reads to authenticated;
+
+create policy "Conversation members can view read receipts"
+  on public.conversation_reads for select to authenticated
+  using (
+    exists (
+      select 1
+      from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+create policy "Users can create their own read receipts"
+  on public.conversation_reads for insert to authenticated
+  with check (
+    user_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+create policy "Users can update their own read receipts"
+  on public.conversation_reads for update to authenticated
+  using (
+    user_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  )
+  with check (
+    user_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+-- SECURITY INVOKER keeps the caller's grants and RLS policies in force.
+create or replace function public.mark_conversation_read(p_conversation_id uuid)
+returns timestamptz
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_read_at timestamptz := pg_catalog.clock_timestamp();
+begin
+  insert into public.conversation_reads (conversation_id, user_id, last_read_at)
+  values (p_conversation_id, (select auth.uid()), v_read_at)
+  on conflict (conversation_id, user_id)
+  do update
+    set last_read_at = greatest(
+      public.conversation_reads.last_read_at,
+      excluded.last_read_at
+    )
+  returning last_read_at into v_read_at;
+
+  return v_read_at;
+end;
+$$;
+
+revoke all on function public.mark_conversation_read(uuid) from public, anon;
+grant execute on function public.mark_conversation_read(uuid) to authenticated;
+
+-- Private conversation channels use this topic format: conversation:<conversation UUID>.
+-- Only conversation members can publish or receive Presence payloads (typing state).
+create policy "Conversation members can receive typing presence"
+  on realtime.messages for select to authenticated
+  using (
+    extension = 'presence'
+    and exists (
+      select 1
+      from public.conversations c
+      where ('conversation:' || c.id::text) = (select realtime.topic())
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+create policy "Conversation members can send typing presence"
+  on realtime.messages for insert to authenticated
+  with check (
+    extension = 'presence'
+    and exists (
+      select 1
+      from public.conversations c
+      where ('conversation:' || c.id::text) = (select realtime.topic())
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'conversation_reads'
+     ) then
+    alter publication supabase_realtime add table public.conversation_reads;
+  end if;
+end;
+$$;
