@@ -22,6 +22,7 @@ import {
   Stack,
   TextField,
   Toolbar,
+  Tooltip,
   Typography
 } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
@@ -113,15 +114,35 @@ function ColorModeButton({ colorMode, onToggleColorMode }) {
   const label = colorMode === "dark" ? "Switch to light mode" : "Switch to dark mode";
 
   return (
-    <IconButton
-      size="small"
-      color="inherit"
-      aria-label={label}
-      title={label}
-      onClick={onToggleColorMode}
-    >
-      {colorMode === "dark" ? <LightModeOutlinedIcon /> : <DarkModeOutlinedIcon />}
-    </IconButton>
+    <Tooltip title={label} placement="bottom">
+      <Box
+        component="span"
+        sx={{
+          display: "inline-flex",
+          flex: "0 0 36px",
+          width: 36,
+          height: 36
+        }}
+      >
+        <IconButton
+          size="small"
+          color="inherit"
+          aria-label={label}
+          onClick={onToggleColorMode}
+          sx={{
+            width: 36,
+            height: 36,
+            minWidth: 36,
+            minHeight: 36,
+            flex: "0 0 36px",
+            p: 0.75,
+            borderRadius: "50%"
+          }}
+        >
+          {colorMode === "dark" ? <LightModeOutlinedIcon /> : <DarkModeOutlinedIcon />}
+        </IconButton>
+      </Box>
+    </Tooltip>
   );
 }
 
@@ -1421,20 +1442,24 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           </Typography>
           <Stack direction="row" spacing={1} alignItems="center">
             <ColorModeButton colorMode={colorMode} onToggleColorMode={onToggleColorMode} />
-            <IconButton
-              aria-label="Open your profile"
-              onClick={() => setProfileDialogProfile(profile)}
-              size="small"
-            >
-              <ProfileAvatar profile={profile} sx={{ width: 32, height: 32 }} />
-            </IconButton>
+            <Tooltip title="Open your profile">
+              <IconButton
+                aria-label="Open your profile"
+                onClick={() => setProfileDialogProfile(profile)}
+                size="small"
+              >
+                <ProfileAvatar profile={profile} sx={{ width: 32, height: 32 }} />
+              </IconButton>
+            </Tooltip>
             <Box sx={{ display: { xs: "none", sm: "block" } }}>
               <Typography variant="body2">{profile.display_name}</Typography>
               <Typography variant="caption" color="text.secondary">@{profile.username}</Typography>
             </Box>
-            <Button color="inherit" size="small" startIcon={<LogoutIcon />} aria-label="Sign out" onClick={onSignOut}>
-              <Box sx={{ display: { xs: "none", sm: "inline" } }}>Sign out</Box>
-            </Button>
+            <Tooltip title="Sign out">
+              <Button color="inherit" size="small" startIcon={<LogoutIcon />} aria-label="Sign out" onClick={onSignOut}>
+                <Box sx={{ display: { xs: "none", sm: "inline" } }}>Sign out</Box>
+              </Button>
+            </Tooltip>
           </Stack>
         </Toolbar>
       </Box>
@@ -1513,20 +1538,24 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           {selectedConversation ? (
             <>
               <Box className="chat-header" sx={{ px: 2, py: 1.5, display: "flex", alignItems: "center", gap: 1.5 }}>
-                <IconButton
-                  aria-label="Back to conversations"
-                  onClick={() => setSelectedId(null)}
-                  sx={{ display: { xs: "inline-flex", md: "none" } }}
-                >
-                  <ArrowBackIcon />
-                </IconButton>
-                <IconButton
-                  aria-label={"View @" + (selectedConversation.peer?.username || "user") + " profile"}
-                  onClick={() => setProfileDialogProfile(selectedPeer)}
-                  size="small"
-                >
-                  <ProfileAvatar profile={selectedPeer} />
-                </IconButton>
+                <Tooltip title="Back to conversations">
+                  <IconButton
+                    aria-label="Back to conversations"
+                    onClick={() => setSelectedId(null)}
+                    sx={{ display: { xs: "inline-flex", md: "none" } }}
+                  >
+                    <ArrowBackIcon />
+                  </IconButton>
+                </Tooltip>
+                <Tooltip title={"View @" + (selectedConversation.peer?.username || "user") + " profile"}>
+                  <IconButton
+                    aria-label={"View @" + (selectedConversation.peer?.username || "user") + " profile"}
+                    onClick={() => setProfileDialogProfile(selectedPeer)}
+                    size="small"
+                  >
+                    <ProfileAvatar profile={selectedPeer} />
+                  </IconButton>
+                </Tooltip>
                 <Box sx={{ minWidth: 0, flex: 1 }}>
                   <Typography variant="subtitle1">
                     {selectedPeer?.display_name || (selectedPeer?.username ? "@" + selectedPeer.username : "Unknown user")}
@@ -1540,13 +1569,17 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       : peerTyping ? "typing…" : "@" + (selectedConversation.peer?.username || "unknown")}
                   </Typography>
                 </Box>
-                <IconButton
-                  aria-label="Conversation options"
-                  disabled={loadingBlocks}
-                  onClick={(event) => setBlockMenuAnchor(event.currentTarget)}
-                >
-                  <MoreVertIcon />
-                </IconButton>
+                <Tooltip title="Conversation options">
+                  <span>
+                    <IconButton
+                      aria-label="Conversation options"
+                      disabled={loadingBlocks}
+                      onClick={(event) => setBlockMenuAnchor(event.currentTarget)}
+                    >
+                      <MoreVertIcon />
+                    </IconButton>
+                  </span>
+                </Tooltip>
               </Box>
               <Divider />
               {conversationBlocked && (
@@ -1629,14 +1662,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                           </Paper>
                           {ownMessage && (
                             <>
-                              <IconButton
-                                size="small"
-                                aria-label="Message actions"
-                                onClick={(event) => openMessageMenu(event, message)}
-                                sx={{ mt: 0.25, flexShrink: 0 }}
-                              >
-                                <MoreVertIcon fontSize="small" />
-                              </IconButton>
+                              <Tooltip title="Message actions">
+                                <IconButton
+                                  size="small"
+                                  aria-label="Message actions"
+                                  onClick={(event) => openMessageMenu(event, message)}
+                                  sx={{ mt: 0.25, flexShrink: 0 }}
+                                >
+                                  <MoreVertIcon fontSize="small" />
+                                </IconButton>
+                              </Tooltip>
                               <ProfileAvatar
                                 profile={senderProfile}
                                 avatarUrl={senderAvatarUrl}
@@ -1703,14 +1738,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     size="small"
                     inputProps={{ maxLength: 4000 }}
                   />
-                  <IconButton
-                    color="primary"
-                    type="submit"
-                    aria-label="Send message"
-                    disabled={!draft.trim() || sending || loadingBlocks}
-                  >
-                    {sending ? <CircularProgress size={22} /> : <SendIcon />}
-                  </IconButton>
+                  <Tooltip title="Send message">
+                    <span>
+                      <IconButton
+                        color="primary"
+                        type="submit"
+                        aria-label="Send message"
+                        disabled={!draft.trim() || sending || loadingBlocks}
+                      >
+                        {sending ? <CircularProgress size={22} /> : <SendIcon />}
+                      </IconButton>
+                    </span>
+                  </Tooltip>
                 </Box>
               )}
             </>
