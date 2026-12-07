@@ -553,3 +553,134 @@ begin
   end if;
 end;
 $$;
+
+-- Block-aware public profiles.
+-- profiles is a username-only directory; profile_details is filtered by RLS.
+create table if not exists public.profile_details (
+  id uuid primary key references public.profiles(id) on delete cascade,
+  display_name text not null,
+  bio text not null default '',
+  avatar_path text,
+  constraint profile_details_display_name_length
+    check (char_length(btrim(display_name)) between 1 and 40),
+  constraint profile_details_bio_length
+    check (char_length(btrim(bio)) <= 280)
+);
+
+insert into public.profile_details (id, display_name, bio, avatar_path)
+select id, display_name, coalesce(bio, ''), avatar_path
+from public.profiles
+on conflict (id) do update
+set display_name = excluded.display_name,
+    bio = excluded.bio,
+    avatar_path = excluded.avatar_path;
+
+alter table public.profile_details enable row level security;
+revoke all on public.profile_details from public, anon, authenticated;
+grant select on public.profile_details to authenticated;
+grant update (display_name, bio, avatar_path) on public.profile_details to authenticated;
+
+drop policy if exists "Users can view profile details unless blocked" on public.profile_details;
+create policy "Users can view profile details unless blocked"
+  on public.profile_details for select to authenticated
+  using (
+    id = (select auth.uid())
+    or not exists (
+      select 1
+      from public.user_blocks b
+      where b.blocker_id = id
+        and b.blocked_id = (select auth.uid())
+    )
+  );
+
+drop policy if exists "Users can update their own profile details" on public.profile_details;
+create policy "Users can update their own profile details"
+  on public.profile_details for update to authenticated
+  using (id = (select auth.uid()))
+  with check (id = (select auth.uid()));
+
+drop policy if exists "Signed-in users can view profiles" on public.profiles;
+drop policy if exists "Users can view usernames" on public.profiles;
+create policy "Users can view usernames"
+  on public.profiles for select to authenticated
+  using (true);
+
+drop policy if exists "Users can update their own profile" on public.profiles;
+revoke select on table public.profiles from public, anon, authenticated;
+grant select (id, username) on table public.profiles to authenticated;
+
+-- The sign-up trigger now creates the username row and protected details row together.
+create or replace function public.create_profile_for_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  requested_username text := lower(coalesce(new.raw_user_meta_data ->> 'username', ''));
+  requested_display_name text := coalesce(
+    nullif(btrim(new.raw_user_meta_data ->> 'display_name'), ''),
+    requested_username
+  );
+begin
+  insert into public.profiles (id, username)
+  values (new.id, requested_username);
+
+  insert into public.profile_details (id, display_name)
+  values (new.id, requested_display_name);
+
+  return new;
+end;
+$$;
+
+revoke all on function public.create_profile_for_new_user() from public, anon, authenticated;
+
+-- Legacy profile columns are removed only after their values have been copied.
+alter table public.profiles
+  drop column if exists display_name,
+  drop column if exists bio,
+  drop column if exists avatar_path;
+
+-- Avatar files must be private because public buckets bypass download RLS.
+update storage.buckets
+set public = false,
+    file_size_limit = 5242880,
+    allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+where id = 'avatars';
+
+drop policy if exists "Users can view their own profile avatars" on storage.objects;
+drop policy if exists "Users can view profile avatars unless blocked" on storage.objects;
+create policy "Users can view profile avatars unless blocked"
+  on storage.objects for select to authenticated
+  using (
+    bucket_id = 'avatars'
+    and not exists (
+      select 1
+      from public.user_blocks b
+      where b.blocker_id::text = (storage.foldername(name))[1]
+        and b.blocked_id = (select auth.uid())
+    )
+  );
+
+-- Do not publish raw profile table rows. Profile detail changes are RLS-filtered.
+do $$
+begin
+  if exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'profiles'
+  ) then
+    alter publication supabase_realtime drop table public.profiles;
+  end if;
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'profile_details'
+     ) then
+    alter publication supabase_realtime add table public.profile_details;
+  end if;
+end;
+$$;
