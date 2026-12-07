@@ -539,9 +539,9 @@ function Messages({ profile, onSignOut }) {
       .subscribe(async (status, error) => {
         if (!active) return;
         if (status === "SUBSCRIBED") {
-          setTypingReady(true);
           try {
             await channel.track({ user_id: profile.id, typing: false });
+            if (active) setTypingReady(true);
           } catch (trackError) {
             if (active) setPageError(trackError.message || "Typing indicators could not start.");
           }
