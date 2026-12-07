@@ -78,44 +78,38 @@ body {
   align-items: stretch;
   gap: 12px;
   padding: 20px;
+  overscroll-behavior: contain;
+}
+
+.message-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.message-bubble {
+  min-width: 0;
+  max-width: min(78%, 560px);
+  flex: 0 1 auto;
+}
+
+.message-row--incoming .message-bubble {
+  max-width: min(calc(100% - 40px), 560px);
+}
+
+.message-row--outgoing .message-bubble {
+  max-width: min(calc(100% - 88px), 560px);
+}
+
+.message-composer {
+  flex: 0 0 auto;
 }
 
 .page-alert {
   width: 100%;
   max-width: 1200px;
   margin: 0 auto 12px;
-}
-
-@media (max-width: 899px) {
-  .app-shell {
-    padding: 0;
-  }
-
-  .workspace {
-    border-left: 0;
-    border-right: 0;
-    border-radius: 0;
-    margin-bottom: 0;
-  }
-
-  .conversation-sidebar {
-    width: 100%;
-    flex: 1 1 auto;
-  }
-
-  .page-alert {
-    padding: 0 12px;
-  }
-}
-
-@media (max-width: 599px) {
-  .auth-paper {
-    padding: 24px;
-  }
-
-  .message-list {
-    padding: 16px;
-  }
 }
 
 .typing-message-bubble {
@@ -159,6 +153,114 @@ body {
   30% {
     opacity: 1;
     transform: translateY(-4px);
+  }
+}
+
+@media (max-width: 899px) {
+  .app-shell {
+    padding: 0;
+  }
+
+  .app-toolbar {
+    padding-inline: 16px;
+  }
+
+  .app-toolbar .MuiToolbar-root {
+    min-height: 56px;
+  }
+
+  .workspace {
+    border-left: 0;
+    border-right: 0;
+    border-radius: 0;
+    margin-bottom: 0;
+  }
+
+  .conversation-sidebar {
+    width: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .chat-panel {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .page-alert {
+    padding: 0 12px;
+  }
+
+  .message-list {
+    padding: 16px;
+  }
+}
+
+@media (max-width: 599px) {
+  .auth-screen {
+    padding: 16px;
+  }
+
+  .auth-paper {
+    padding: 24px 20px;
+  }
+
+  .conversation-sidebar-header {
+    padding: 12px 16px !important;
+  }
+
+  .chat-header {
+    min-height: 60px;
+    padding: 8px 10px !important;
+    gap: 8px !important;
+  }
+
+  .chat-header .MuiAvatar-root {
+    width: 36px;
+    height: 36px;
+  }
+
+  .message-list {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .message-row .MuiAvatar-root {
+    width: 28px;
+    height: 28px;
+  }
+
+  .message-row--outgoing .MuiIconButton-root {
+    width: 28px;
+    height: 28px;
+    padding: 4px;
+  }
+
+  .message-row--incoming .message-bubble {
+    max-width: calc(100% - 36px);
+  }
+
+  .message-row--outgoing .message-bubble {
+    max-width: calc(100% - 76px);
+  }
+
+  .message-composer {
+    gap: 8px !important;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom)) !important;
+  }
+
+  .message-composer .MuiTextField-root {
+    min-width: 0;
+  }
+
+  .message-composer .MuiInputBase-root {
+    font-size: 16px;
+  }
+
+  .message-composer .MuiIconButton-root {
+    width: 44px;
+    height: 44px;
+    flex: 0 0 44px;
   }
 }
 
