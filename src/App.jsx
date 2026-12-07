@@ -84,12 +84,24 @@ function useAvatarUrl(path) {
   return avatar.path === path ? avatar.url : "";
 }
 
-function ProfileAvatar({ profile, sx }) {
-  const url = useAvatarUrl(profile?.avatar_path);
+function ProfileAvatar({ profile, sx, avatarUrl }) {
+  const loadedUrl = useAvatarUrl(avatarUrl === undefined ? profile?.avatar_path : null);
+  const url = avatarUrl === undefined ? loadedUrl : avatarUrl;
+
   return (
     <Avatar src={url || undefined} sx={sx}>
       {initials(profile?.display_name || profile?.username)}
     </Avatar>
+  );
+}
+
+function TypingDots() {
+  return (
+    <span className="typing-dots" role="img" aria-label="Typing">
+      <span />
+      <span />
+      <span />
+    </span>
   );
 }
 
@@ -667,6 +679,8 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
   const selectedPeer = visibleProfileFor(selectedConversation?.peer, userBlocks, profile.id);
   const profileForDialog = visibleProfileFor(profileDialogProfile, userBlocks, profile.id);
+  const ownMessageAvatarUrl = useAvatarUrl(profile.avatar_path);
+  const peerMessageAvatarUrl = useAvatarUrl(selectedPeer?.avatar_path);
   const selectedPeerId = selectedConversation?.peer?.id || null;
   const blockedByMe = Boolean(selectedPeerId && userBlocks.some((block) =>
     block.blocker_id === profile.id && block.blocked_id === selectedPeerId
@@ -1128,7 +1142,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
 
   useEffect(() => {
     endOfMessagesRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages]);
+  }, [messages, peerTyping]);
 
   const sortedConversations = useMemo(() => {
     return [...conversations].sort((first, second) => {
@@ -1525,7 +1539,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                   <Box sx={{ display: "grid", placeItems: "center", flex: 1 }}>
                     <CircularProgress size={24} />
                   </Box>
-                ) : messages.length === 0 ? (
+                ) : messages.length === 0 && !peerTyping ? (
                   <Box sx={{ display: "grid", placeItems: "center", flex: 1, px: 3 }}>
                     <Stack spacing={1} alignItems="center">
                       <Typography variant="h6">Say hello</Typography>
@@ -1535,58 +1549,108 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                     </Stack>
                   </Box>
                 ) : (
-                  messages.map((message) => {
-                    const ownMessage = message.sender_id === profile.id;
-                    return (
-                      <Box
-                        key={message.id}
-                        sx={{
-                          display: "flex",
-                          alignItems: "flex-start",
-                          justifyContent: ownMessage ? "flex-end" : "flex-start",
-                          gap: 0.5,
-                          width: "100%"
-                        }}
-                      >
-                        {ownMessage && (
-                          <IconButton
-                            size="small"
-                            aria-label="Message actions"
-                            onClick={(event) => openMessageMenu(event, message)}
-                            sx={{ mt: 0.25, flexShrink: 0 }}
-                          >
-                            <MoreVertIcon fontSize="small" />
-                          </IconButton>
-                        )}
-                        <Paper
-                          elevation={0}
+                  <>
+                    {messages.map((message) => {
+                      const ownMessage = message.sender_id === profile.id;
+                      const senderProfile = ownMessage ? profile : selectedPeer;
+                      const senderAvatarUrl = ownMessage ? ownMessageAvatarUrl : peerMessageAvatarUrl;
+
+                      return (
+                        <Box
+                          key={message.id}
                           sx={{
-                            maxWidth: "min(78%, 560px)",
-                            minWidth: 0,
-                            px: 1.75,
-                            py: 1,
-                            bgcolor: ownMessage ? "primary.main" : "action.hover",
-                            color: ownMessage ? "primary.contrastText" : "text.primary",
-                            overflowWrap: "anywhere"
+                            display: "flex",
+                            alignItems: "flex-end",
+                            justifyContent: ownMessage ? "flex-end" : "flex-start",
+                            gap: 0.75,
+                            width: "100%"
                           }}
                         >
-                          <Typography variant="body1" sx={{ whiteSpace: "pre-wrap" }}>
-                            {message.body}
-                          </Typography>
-                          <Typography
-                            variant="caption"
-                            sx={{ display: "block", textAlign: "right", opacity: 0.75, mt: 0.25 }}
+                          {!ownMessage && (
+                            <ProfileAvatar
+                              profile={senderProfile}
+                              avatarUrl={senderAvatarUrl}
+                              sx={{ width: 32, height: 32, flexShrink: 0 }}
+                            />
+                          )}
+                          <Paper
+                            elevation={0}
+                            sx={{
+                              maxWidth: "min(78%, 560px)",
+                              minWidth: 0,
+                              px: 1.75,
+                              py: 1,
+                              bgcolor: ownMessage ? "primary.main" : "action.hover",
+                              color: ownMessage ? "primary.contrastText" : "text.primary",
+                              overflowWrap: "anywhere"
+                            }}
                           >
-                            {formatMessageTime(message.created_at)}
-                            {message.edited_at ? " · Edited" : ""}
-                            {ownMessage && message.id === latestOwnMessage?.id
-                              ? " · " + (latestOwnMessageIsRead ? "Read" : "Sent")
-                              : ""}
-                          </Typography>
+                            <Typography variant="body1" sx={{ whiteSpace: "pre-wrap" }}>
+                              {message.body}
+                            </Typography>
+                            <Typography
+                              variant="caption"
+                              sx={{ display: "block", textAlign: "right", opacity: 0.75, mt: 0.25 }}
+                            >
+                              {formatMessageTime(message.created_at)}
+                              {message.edited_at ? " · Edited" : ""}
+                              {ownMessage && message.id === latestOwnMessage?.id
+                                ? " · " + (latestOwnMessageIsRead ? "Read" : "Sent")
+                                : ""}
+                            </Typography>
+                          </Paper>
+                          {ownMessage && (
+                            <>
+                              <IconButton
+                                size="small"
+                                aria-label="Message actions"
+                                onClick={(event) => openMessageMenu(event, message)}
+                                sx={{ mt: 0.25, flexShrink: 0 }}
+                              >
+                                <MoreVertIcon fontSize="small" />
+                              </IconButton>
+                              <ProfileAvatar
+                                profile={senderProfile}
+                                avatarUrl={senderAvatarUrl}
+                                sx={{ width: 32, height: 32, flexShrink: 0 }}
+                              />
+                            </>
+                          )}
+                        </Box>
+                      );
+                    })}
+                    {peerTyping && !conversationBlocked && (
+                      <Box
+                        sx={{
+                          display: "flex",
+                          alignItems: "flex-end",
+                          justifyContent: "flex-start",
+                          gap: 0.75,
+                          width: "100%"
+                        }}
+                        aria-label={(selectedPeer?.display_name || selectedPeer?.username || "Someone") + " is typing"}
+                      >
+                        <ProfileAvatar
+                          profile={selectedPeer}
+                          avatarUrl={peerMessageAvatarUrl}
+                          sx={{ width: 32, height: 32, flexShrink: 0 }}
+                        />
+                        <Paper
+                          elevation={0}
+                          className="typing-message-bubble"
+                          sx={{
+                            minWidth: 68,
+                            px: 1.75,
+                            py: 1.35,
+                            bgcolor: "action.hover",
+                            color: "text.secondary"
+                          }}
+                        >
+                          <TypingDots />
                         </Paper>
                       </Box>
-                    );
-                  })
+                    )}
+                  </>
                 )}
                 <div ref={endOfMessagesRef} />
               </Box>
