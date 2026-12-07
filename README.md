@@ -8,9 +8,11 @@ A deliberately small messaging site built with the standard MUI Material compone
 - Public usernames (email addresses are not shown to other users)
 - Start a one-to-one conversation by username
 - Send and receive text messages in real time
+- Live typing indicators in open conversations
+- Live read receipts for the latest outgoing message (Sent / Read)
 - Responsive conversation list and chat view
 
-No groups, attachments, reactions, read receipts, or extra settings yet.
+No groups, attachments, reactions, or extra settings yet.
 
 ## Local development
 
@@ -28,9 +30,9 @@ The browser app uses only the Supabase publishable key. Never put a Supabase sec
 
 In the Supabase dashboard, open Authentication > URL Configuration. Set the Site URL to `https://bradleysouciercomputer.github.io/MUIMessages/` and add that exact URL (including the trailing slash) to Redirect URLs. New account confirmation requests explicitly use this project-page URL, and Supabase only honors it when it is on the Redirect URLs allow list.
 
-The SQL in supabase/schema.sql is the schema applied to the MUIMessages Supabase project. It creates profiles, one-to-one conversations, and messages, enables row-level security on every exposed table, and enables Realtime for messages.
+The SQL in supabase/schema.sql documents the MUIMessages database. It creates profiles, one-to-one conversations, messages, and per-user conversation read positions, with row-level security on every exposed table. Realtime is enabled for messages and read positions. Typing uses private Realtime Presence channels; database policies allow only the two participants in a conversation to publish or receive presence.
 
-Profile rows are created by an Auth trigger. The app can read usernames and display names after sign-in; it cannot read other users' email addresses. Conversation and message policies restrict reads and writes to conversation participants, and messages can only be sent using the signed-in user's own ID.
+Profile rows are created by an Auth trigger. The app can read usernames and display names after sign-in; it cannot read other users' email addresses. Conversation and message policies restrict reads and writes to conversation participants, and messages can only be sent using the signed-in user's own ID. Read-position policies let both participants see receipt status, while each user can only create or update their own read position. The mark-as-read RPC runs as the caller and continues to obey those row-level security policies.
 
 ## GitHub Pages
 
