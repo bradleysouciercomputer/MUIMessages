@@ -93,7 +93,7 @@ function visibleProfileFor(profile, blocks, viewerId) {
     block.blocker_id === profile.id && block.blocked_id === viewerId
   );
   return ownerBlockedViewer
-    ? { id: profile.id, username: profile.username }
+    ? { id: profile.id, username: profile.username, detailsHidden: true }
     : profile;
 }
 
@@ -445,7 +445,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
         const { error: uploadError } = await supabase.storage
           .from("avatars")
           .upload(uploadedPath, avatarFile, {
-            cacheControl: "3600",
+            cacheControl: "60",
             contentType: avatarFile.type,
             upsert: false
           });
@@ -534,9 +534,11 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
               </Stack>
             ) : (
               <Stack spacing={0.25} alignItems="center">
-                <Typography variant="h6" textAlign="center">
-                  {profileToShow.display_name || profileToShow.username}
-                </Typography>
+                {!profileToShow.detailsHidden && (
+                  <Typography variant="h6" textAlign="center">
+                    {profileToShow.display_name || profileToShow.username}
+                  </Typography>
+                )}
                 <Typography variant="body2" color="text.secondary">
                   @{profileToShow.username}
                 </Typography>
@@ -576,7 +578,11 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
               </Stack>
             ) : (
               <Box sx={{ width: "100%" }}>
-                {profileToShow.bio ? (
+                {profileToShow.detailsHidden ? (
+                  <Typography variant="body2" color="text.secondary" textAlign="center">
+                    Only this username is visible because this person has blocked you.
+                  </Typography>
+                ) : profileToShow.bio ? (
                   <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
                     {profileToShow.bio}
                   </Typography>
