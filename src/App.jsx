@@ -43,6 +43,11 @@ function initials(value) {
     .toUpperCase();
 }
 
+function avatarPublicUrl(path) {
+  if (!path) return undefined;
+  return supabase.storage.from("avatars").getPublicUrl(path).data.publicUrl;
+}
+
 function formatMessageTime(value) {
   const date = new Date(value);
   const now = new Date();
@@ -284,7 +289,283 @@ function NewMessageDialog({ open, onClose, onStart }) {
   );
 }
 
-function Messages({ profile, onSignOut }) {
+function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSaved }) {
+  const [editing, setEditing] = useState(false);
+  const [displayName, setDisplayName] = useState("");
+  const [bio, setBio] = useState("");
+  const [avatarFile, setAvatarFile] = useState(null);
+  const [removeAvatar, setRemoveAvatar] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open || !profileToShow) return;
+    setEditing(false);
+    setDisplayName(profileToShow.display_name || "");
+    setBio(profileToShow.bio || "");
+    setAvatarFile(null);
+    setRemoveAvatar(false);
+    setError("");
+  }, [
+    open,
+    profileToShow?.id,
+    profileToShow?.display_name,
+    profileToShow?.bio,
+    profileToShow?.avatar_path
+  ]);
+
+  useEffect(() => {
+    if (!avatarFile) {
+      setPreviewUrl("");
+      return undefined;
+    }
+    const objectUrl = URL.createObjectURL(avatarFile);
+    setPreviewUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [avatarFile]);
+
+  if (!profileToShow) return null;
+
+  const shownAvatar = previewUrl || (
+    removeAvatar ? undefined : avatarPublicUrl(profileToShow.avatar_path)
+  );
+
+  function choosePhoto(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    const supportedTypes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+    if (!supportedTypes.includes(file.type)) {
+      setError("Choose a JPG, PNG, WebP, or GIF image.");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setError("Profile photos must be 5 MB or smaller.");
+      return;
+    }
+
+    setError("");
+    setAvatarFile(file);
+    setRemoveAvatar(false);
+  }
+
+  function cancelEditing() {
+    setEditing(false);
+    setDisplayName(profileToShow.display_name || "");
+    setBio(profileToShow.bio || "");
+    setAvatarFile(null);
+    setRemoveAvatar(false);
+    setError("");
+  }
+
+  async function saveProfile(event) {
+    event.preventDefault();
+    const cleanDisplayName = displayName.trim();
+    const cleanBio = bio.trim();
+
+    if (!cleanDisplayName || cleanDisplayName.length > 40) {
+      setError("Enter a display name up to 40 characters long.");
+      return;
+    }
+    if (cleanBio.length > 280) {
+      setError("Your bio must be 280 characters or fewer.");
+      return;
+    }
+    if (busy) return;
+
+    setBusy(true);
+    setError("");
+    let uploadedPath = null;
+
+    try {
+      let nextAvatarPath = removeAvatar ? null : profileToShow.avatar_path;
+
+      if (avatarFile) {
+        const extensions = {
+          "image/jpeg": "jpg",
+          "image/png": "png",
+          "image/webp": "webp",
+          "image/gif": "gif"
+        };
+        uploadedPath = profileToShow.id + "/" + Date.now() + "-" +
+          Math.random().toString(36).slice(2) + "." + extensions[avatarFile.type];
+
+        const { error: uploadError } = await supabase.storage
+          .from("avatars")
+          .upload(uploadedPath, avatarFile, {
+            cacheControl: "3600",
+            contentType: avatarFile.type,
+            upsert: false
+          });
+        if (uploadError) throw uploadError;
+        nextAvatarPath = uploadedPath;
+      }
+
+      const { data, error: updateError } = await supabase
+        .from("profiles")
+        .update({
+          display_name: cleanDisplayName,
+          bio: cleanBio,
+          avatar_path: nextAvatarPath
+        })
+        .eq("id", profileToShow.id)
+        .select("id, username, display_name, bio, avatar_path, created_at")
+        .single();
+
+      if (updateError) {
+        if (uploadedPath) {
+          await supabase.storage.from("avatars").remove([uploadedPath]);
+          uploadedPath = null;
+        }
+        throw updateError;
+      }
+
+      onSaved(data);
+
+      if (profileToShow.avatar_path && profileToShow.avatar_path !== nextAvatarPath) {
+        await supabase.storage.from("avatars").remove([profileToShow.avatar_path]);
+      }
+
+      onClose();
+    } catch (saveError) {
+      setError(saveError.message || "Your profile couldn't be saved.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+      fullWidth
+      maxWidth="xs"
+    >
+      <Box component="form" onSubmit={saveProfile}>
+        <DialogTitle>Profile</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2.5} alignItems="center" sx={{ pt: 1 }}>
+            <Avatar
+              src={shownAvatar}
+              alt={profileToShow.display_name || profileToShow.username}
+              sx={{ width: 104, height: 104, fontSize: 32 }}
+            >
+              {initials(profileToShow.display_name || profileToShow.username)}
+            </Avatar>
+
+            {editing ? (
+              <Stack direction="row" spacing={1} justifyContent="center">
+                <Button component="label" variant="outlined" size="small">
+                  Choose photo
+                  <input
+                    hidden
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={choosePhoto}
+                  />
+                </Button>
+                {(profileToShow.avatar_path || avatarFile) && !removeAvatar && (
+                  <Button
+                    color="error"
+                    size="small"
+                    onClick={() => {
+                      setAvatarFile(null);
+                      setRemoveAvatar(true);
+                    }}
+                  >
+                    Remove
+                  </Button>
+                )}
+              </Stack>
+            ) : (
+              <Stack spacing={0.25} alignItems="center">
+                <Typography variant="h6" textAlign="center">
+                  {profileToShow.display_name || profileToShow.username}
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  @{profileToShow.username}
+                </Typography>
+              </Stack>
+            )}
+
+            {editing ? (
+              <Stack spacing={2} sx={{ width: "100%" }}>
+                <TextField
+                  label="Display name"
+                  value={displayName}
+                  onChange={(event) => setDisplayName(event.target.value)}
+                  inputProps={{ maxLength: 40 }}
+                  fullWidth
+                  required
+                />
+                <TextField
+                  label="Bio"
+                  value={bio}
+                  onChange={(event) => setBio(event.target.value)}
+                  inputProps={{ maxLength: 280 }}
+                  helperText={bio.length + "/280"}
+                  multiline
+                  minRows={3}
+                  maxRows={5}
+                  fullWidth
+                />
+                <Box>
+                  <Typography variant="body2" color="text.secondary">
+                    Username
+                  </Typography>
+                  <Typography variant="body1">@{profileToShow.username}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    Usernames can't be changed.
+                  </Typography>
+                </Box>
+              </Stack>
+            ) : (
+              <Box sx={{ width: "100%" }}>
+                {profileToShow.bio ? (
+                  <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                    {profileToShow.bio}
+                  </Typography>
+                ) : (
+                  <Typography variant="body2" color="text.secondary" textAlign="center">
+                    No bio yet.
+                  </Typography>
+                )}
+              </Box>
+            )}
+
+            {error && <Alert severity="error" sx={{ width: "100%" }}>{error}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          {editing ? (
+            <>
+              <Button onClick={cancelEditing} disabled={busy}>Cancel</Button>
+              <Button
+                type="submit"
+                variant="contained"
+                disabled={busy || !displayName.trim()}
+              >
+                {busy ? "Saving…" : "Save"}
+              </Button>
+            </>
+          ) : editable ? (
+            <Button variant="contained" onClick={() => setEditing(true)}>
+              Edit profile
+            </Button>
+          ) : (
+            <Button onClick={onClose}>Close</Button>
+          )}
+        </DialogActions>
+      </Box>
+    </Dialog>
+  );
+}
+
+function Messages({ profile, onSignOut, onProfileUpdate }) {
   const [conversations, setConversations] = useState([]);
   const [lastMessages, setLastMessages] = useState({});
   const [selectedId, setSelectedId] = useState(null);
@@ -310,6 +591,7 @@ function Messages({ profile, onSignOut }) {
   const [blockMenuAnchor, setBlockMenuAnchor] = useState(null);
   const [blockDialogTarget, setBlockDialogTarget] = useState(null);
   const [blockBusy, setBlockBusy] = useState(false);
+  const [profileDialogProfile, setProfileDialogProfile] = useState(null);
   const endOfMessagesRef = useRef(null);
   const typingChannelRef = useRef(null);
   const typingStopTimerRef = useRef(null);
@@ -381,7 +663,7 @@ function Messages({ profile, onSignOut }) {
     const conversationIds = rows.map((row) => row.id);
 
     const [profileResult, messageResult] = await Promise.all([
-      supabase.from("profiles").select("id, username, display_name").in("id", otherIds),
+      supabase.from("profiles").select("id, username, display_name, bio, avatar_path, created_at").in("id", otherIds),
       supabase
         .from("messages")
         .select("id, conversation_id, sender_id, body, created_at, edited_at")
@@ -583,12 +865,30 @@ function Messages({ profile, onSignOut }) {
           });
         }
       )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "profiles" },
+        (payload) => {
+          const updatedProfile = payload.new;
+          if (!updatedProfile?.id) return;
+
+          setConversations((current) => current.map((conversation) => (
+            conversation.peer?.id === updatedProfile.id
+              ? { ...conversation, peer: { ...conversation.peer, ...updatedProfile } }
+              : conversation
+          )));
+
+          if (updatedProfile.id === profile.id) {
+            onProfileUpdate(updatedProfile);
+          }
+        }
+      )
       .subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [profile.id, selectedId, refreshConversations, markConversationRead]);
+  }, [profile.id, selectedId, refreshConversations, markConversationRead, onProfileUpdate]);
 
   useEffect(() => {
     if (!selectedId || loadingBlocks) return undefined;
@@ -756,7 +1056,7 @@ function Messages({ profile, onSignOut }) {
 
     const { data: target, error: profileError } = await supabase
       .from("profiles")
-      .select("id, username, display_name")
+      .select("id, username, display_name, bio, avatar_path, created_at")
       .eq("username", cleanUsername)
       .maybeSingle();
 
@@ -977,7 +1277,15 @@ function Messages({ profile, onSignOut }) {
             MUI Messages
           </Typography>
           <Stack direction="row" spacing={1} alignItems="center">
-            <Avatar sx={{ width: 32, height: 32 }}>{initials(profile.display_name)}</Avatar>
+            <IconButton
+              aria-label="Open your profile"
+              onClick={() => setProfileDialogProfile(profile)}
+              size="small"
+            >
+              <Avatar src={avatarPublicUrl(profile.avatar_path)} sx={{ width: 32, height: 32 }}>
+                {initials(profile.display_name)}
+              </Avatar>
+            </IconButton>
             <Box sx={{ display: { xs: "none", sm: "block" } }}>
               <Typography variant="body2">{profile.display_name}</Typography>
               <Typography variant="caption" color="text.secondary">@{profile.username}</Typography>
@@ -1034,7 +1342,9 @@ function Messages({ profile, onSignOut }) {
                       sx={{ px: 2, py: 1.5, alignItems: "flex-start" }}
                     >
                       <ListItemAvatar sx={{ minWidth: 48 }}>
-                        <Avatar>{initials(peer?.display_name || peer?.username)}</Avatar>
+                        <Avatar src={avatarPublicUrl(peer?.avatar_path)}>
+                          {initials(peer?.display_name || peer?.username)}
+                        </Avatar>
                       </ListItemAvatar>
                       <ListItemText
                         primary={peer?.display_name || "Unknown user"}
@@ -1070,7 +1380,15 @@ function Messages({ profile, onSignOut }) {
                 >
                   <ArrowBackIcon />
                 </IconButton>
-                <Avatar>{initials(selectedConversation.peer?.display_name)}</Avatar>
+                <IconButton
+                  aria-label={"View @" + (selectedConversation.peer?.username || "user") + " profile"}
+                  onClick={() => setProfileDialogProfile(selectedConversation.peer)}
+                  size="small"
+                >
+                  <Avatar src={avatarPublicUrl(selectedConversation.peer?.avatar_path)}>
+                    {initials(selectedConversation.peer?.display_name || selectedConversation.peer?.username)}
+                  </Avatar>
+                </IconButton>
                 <Box sx={{ minWidth: 0, flex: 1 }}>
                   <Typography variant="subtitle1">
                     {selectedConversation.peer?.display_name || "Unknown user"}
@@ -1215,6 +1533,22 @@ function Messages({ profile, onSignOut }) {
           )}
         </Box>
       </Paper>
+
+      <ProfileDialog
+        open={Boolean(profileDialogProfile)}
+        profile={profileDialogProfile}
+        editable={profileDialogProfile?.id === profile.id}
+        onClose={() => setProfileDialogProfile(null)}
+        onSaved={(updatedProfile) => {
+          onProfileUpdate(updatedProfile);
+          setProfileDialogProfile(updatedProfile);
+          setConversations((current) => current.map((conversation) => (
+            conversation.peer?.id === updatedProfile.id
+              ? { ...conversation, peer: updatedProfile }
+              : conversation
+          )));
+        }}
+      />
 
       <NewMessageDialog
         open={newMessageOpen}
@@ -1411,7 +1745,7 @@ export default function App() {
     setProfileError("");
     supabase
       .from("profiles")
-      .select("id, username, display_name")
+      .select("id, username, display_name, bio, avatar_path, created_at")
       .eq("id", session.user.id)
       .single()
       .then(({ data, error }) => {
@@ -1454,5 +1788,5 @@ export default function App() {
     );
   }
 
-  return <Messages profile={profile} onSignOut={signOut} />;
+  return <Messages profile={profile} onSignOut={signOut} onProfileUpdate={setProfile} />;
 }
