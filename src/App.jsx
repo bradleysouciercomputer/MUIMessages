@@ -756,7 +756,9 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
       const details = detailsById.get(otherId);
       return {
         ...row,
-        peer: identity ? { ...identity, ...(details || {}) } : null
+        peer: identity
+          ? { ...identity, ...(details || {}), detailsHidden: !details }
+          : null
       };
     }));
     setLastMessages(latestByConversation);
@@ -771,17 +773,17 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
     );
     if (hiddenOwnerIds.size === 0) return;
 
+    const hideProfile = (candidate) => (
+      candidate && hiddenOwnerIds.has(candidate.id)
+        ? { id: candidate.id, username: candidate.username, detailsHidden: true }
+        : candidate
+    );
+
     setConversations((current) => current.map((conversation) => {
-      if (!conversation.peer || !hiddenOwnerIds.has(conversation.peer.id)) return conversation;
-      return {
-        ...conversation,
-        peer: {
-          id: conversation.peer.id,
-          username: conversation.peer.username,
-          detailsHidden: true
-        }
-      };
+      const peer = hideProfile(conversation.peer);
+      return peer === conversation.peer ? conversation : { ...conversation, peer };
     }));
+    setProfileDialogProfile((current) => hideProfile(current));
   }, [userBlocks, profile.id]);
 
   useEffect(() => {
