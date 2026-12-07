@@ -1087,3 +1087,7 @@ create policy "Users can block other users"
         and blocked.is_deleted = false
     )
   );
+
+-- The account-deletion Edge Function must look up the reserved username before
+-- deleting the Auth user. Keep this grant limited to the public identity columns.
+grant select (id, username, is_deleted) on table public.profiles to service_role;
