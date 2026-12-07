@@ -1046,3 +1046,44 @@ begin
   end if;
 end;
 $$;
+
+-- Additional protections for already-issued access tokens after account deletion.
+-- Deleted users can still be authenticated until an existing access JWT expires,
+-- so private profile details and new block operations must check the retained marker.
+drop policy if exists "Users can view profile details unless blocked" on public.profile_details;
+create policy "Users can view profile details unless blocked"
+  on public.profile_details for select to authenticated
+  using (
+    exists (
+      select 1 from public.profiles viewer
+      where viewer.id = (select auth.uid())
+        and viewer.is_deleted = false
+    )
+    and (
+      id = (select auth.uid())
+      or not exists (
+        select 1
+        from public.user_blocks b
+        where b.blocker_id = id
+          and b.blocked_id = (select auth.uid())
+      )
+    )
+  );
+
+drop policy if exists "Users can block other users" on public.user_blocks;
+create policy "Users can block other users"
+  on public.user_blocks for insert to authenticated
+  with check (
+    blocker_id = (select auth.uid())
+    and blocked_id <> (select auth.uid())
+    and exists (
+      select 1 from public.profiles blocker
+      where blocker.id = (select auth.uid())
+        and blocker.is_deleted = false
+    )
+    and exists (
+      select 1 from public.profiles blocked
+      where blocked.id = blocked_id
+        and blocked.is_deleted = false
+    )
+  );
