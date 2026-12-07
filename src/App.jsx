@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert,
   Avatar,
+  Badge,
   Box,
   Button,
   CircularProgress,
@@ -97,6 +98,29 @@ function ProfileAvatar({ profile, sx, avatarUrl }) {
     <Avatar src={url || undefined} sx={sx}>
       {initials(profile?.display_name || profile?.username)}
     </Avatar>
+  );
+}
+
+function PresenceAvatar({ profile, online = false, sx, avatarUrl }) {
+  return (
+    <Badge
+      overlap="circular"
+      variant="dot"
+      color="success"
+      invisible={!online}
+      anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
+      sx={{
+        "& .MuiBadge-badge": {
+          width: 10,
+          height: 10,
+          minWidth: 10,
+          border: "2px solid",
+          borderColor: "background.paper"
+        }
+      }}
+    >
+      <ProfileAvatar profile={profile} sx={sx} avatarUrl={avatarUrl} />
+    </Badge>
   );
 }
 
@@ -780,6 +804,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [pageError, setPageError] = useState("");
   const [peerTyping, setPeerTyping] = useState(false);
   const [typingReady, setTypingReady] = useState(false);
+  const [onlineUsers, setOnlineUsers] = useState({});
   const [conversationReads, setConversationReads] = useState({});
   const [messageMenuAnchor, setMessageMenuAnchor] = useState(null);
   const [messageActionTarget, setMessageActionTarget] = useState(null);
@@ -821,6 +846,26 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const conversationBlocked = blockedByMe || blockedByPeer;
   const peerAccountDeleted = Boolean(selectedPeer?.is_deleted);
   const conversationUnavailable = conversationBlocked || peerAccountDeleted;
+  const presencePeerIds = useMemo(() => {
+    const blockedPeerIds = new Set(
+      userBlocks.flatMap((block) => (
+        block.blocker_id === profile.id
+          ? [block.blocked_id]
+          : block.blocked_id === profile.id
+            ? [block.blocker_id]
+            : []
+      ))
+    );
+
+    return [...new Set(conversations
+      .filter((conversation) =>
+        conversation.peer?.id &&
+        !conversation.peer.is_deleted &&
+        !blockedPeerIds.has(conversation.peer.id)
+      )
+      .map((conversation) => conversation.peer.id))]
+      .sort();
+  }, [conversations, userBlocks, profile.id]);
 
   const fetchConversationReads = useCallback(async (conversationId) => {
     const { data, error } = await supabase
@@ -972,6 +1017,72 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       active = false;
     };
   }, [refreshConversations]);
+
+  useEffect(() => {
+    let active = true;
+    const channels = [];
+
+    setOnlineUsers({});
+
+    const ownStatusChannel = supabase.channel("user-status:" + profile.id, {
+      config: { private: true }
+    });
+    channels.push(ownStatusChannel);
+
+    ownStatusChannel.subscribe(async (status) => {
+      if (!active || status !== "SUBSCRIBED") return;
+      try {
+        await ownStatusChannel.track({ user_id: profile.id, online: true });
+      } catch {
+        // Presence is supplementary; a status-channel failure should not interrupt messaging.
+      }
+    });
+
+    for (const peerId of presencePeerIds) {
+      const channel = supabase.channel("user-status:" + peerId, {
+        config: { private: true }
+      });
+
+      const syncOnlineStatus = () => {
+        const entries = Object.values(channel.presenceState()).flat();
+        const isOnline = entries.some((entry) =>
+          entry.user_id === peerId && entry.online === true
+        );
+
+        if (!active) return;
+        setOnlineUsers((current) => (
+          current[peerId] === isOnline
+            ? current
+            : { ...current, [peerId]: isOnline }
+        ));
+      };
+
+      channel
+        .on("presence", { event: "sync" }, syncOnlineStatus)
+        .on("presence", { event: "join" }, syncOnlineStatus)
+        .on("presence", { event: "leave" }, syncOnlineStatus)
+        .subscribe((status) => {
+          if (!active) return;
+          if (status === "SUBSCRIBED") {
+            syncOnlineStatus();
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+            setOnlineUsers((current) => (
+              current[peerId]
+                ? { ...current, [peerId]: false }
+                : current
+            ));
+          }
+        });
+
+      channels.push(channel);
+    }
+
+    return () => {
+      active = false;
+      channels.forEach((channel) => supabase.removeChannel(channel));
+      setOnlineUsers({});
+    };
+  }, [profile.id, presencePeerIds]);
 
   useEffect(() => {
     let active = true;
@@ -1667,7 +1778,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       sx={{ px: 2, py: 1.5, alignItems: "flex-start" }}
                     >
                       <ListItemAvatar sx={{ minWidth: 48 }}>
-                        <ProfileAvatar profile={peer} />
+                        <PresenceAvatar
+                          profile={peer}
+                          online={Boolean(peer?.id && onlineUsers[peer.id])}
+                        />
                       </ListItemAvatar>
                       <ListItemText
                         primary={peer?.display_name || (peer?.username ? "@" + peer.username : "Unknown user")}
@@ -1713,7 +1827,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     onClick={() => setProfileDialogProfile(selectedPeer)}
                     size="small"
                   >
-                    <ProfileAvatar profile={selectedPeer} />
+                    <PresenceAvatar
+                      profile={selectedPeer}
+                      online={Boolean(selectedPeer?.id && onlineUsers[selectedPeer.id])}
+                    />
                   </IconButton>
                 </Tooltip>
                 <Box sx={{ minWidth: 0, flex: 1 }}>
@@ -1728,7 +1845,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       ? "Account deleted"
                       : conversationBlocked
                         ? (blockedByMe ? "Blocked" : "You can't message this person")
-                        : peerTyping ? "typing…" : "@" + (selectedConversation.peer?.username || "unknown")}
+                        : peerTyping
+                          ? "typing…"
+                          : selectedPeer?.id && onlineUsers[selectedPeer.id]
+                            ? "Online"
+                            : "@" + (selectedConversation.peer?.username || "unknown")}
                   </Typography>
                 </Box>
                 <Tooltip title="Conversation options">
