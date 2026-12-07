@@ -1778,6 +1778,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               <List disablePadding>
                 {sortedConversations.map((conversation) => {
                   const peer = visibleProfileFor(conversation.peer, userBlocks, profile.id);
+                  const peerBlocked = userBlocks.some((block) =>
+                    (block.blocker_id === profile.id && block.blocked_id === peer?.id) ||
+                    (block.blocker_id === peer?.id && block.blocked_id === profile.id)
+                  );
                   const lastMessage = lastMessages[conversation.id];
                   return (
                     <ListItemButton
@@ -1789,7 +1793,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       <ListItemAvatar sx={{ minWidth: 48 }}>
                         <PresenceAvatar
                           profile={peer}
-                          online={Boolean(peer?.id && onlineUsers[peer.id])}
+                          online={Boolean(peer?.id && !peer.is_deleted && !peerBlocked && onlineUsers[peer.id])}
                         />
                       </ListItemAvatar>
                       <ListItemText
@@ -1838,7 +1842,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   >
                     <PresenceAvatar
                       profile={selectedPeer}
-                      online={Boolean(selectedPeer?.id && onlineUsers[selectedPeer.id])}
+                      online={Boolean(selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id])}
                     />
                   </IconButton>
                 </Tooltip>
@@ -1856,7 +1860,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                         ? (blockedByMe ? "Blocked" : "You can't message this person")
                         : peerTyping
                           ? "typing…"
-                          : selectedPeer?.id && onlineUsers[selectedPeer.id]
+                          : selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id]
                             ? "Online"
                             : "@" + (selectedConversation.peer?.username || "unknown")}
                   </Typography>
