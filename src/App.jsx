@@ -459,7 +459,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
 
             {editing ? (
               <Stack direction="row" spacing={1} justifyContent="center">
-                <Button component="label" variant="outlined" size="small">
+                <Button component="label" type="button" variant="outlined" size="small">
                   Choose photo
                   <input
                     hidden
@@ -470,6 +470,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
                 </Button>
                 {(profileToShow.avatar_path || avatarFile) && !removeAvatar && (
                   <Button
+                    type="button"
                     color="error"
                     size="small"
                     onClick={() => {
@@ -543,7 +544,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
         <DialogActions>
           {editing ? (
             <>
-              <Button onClick={cancelEditing} disabled={busy}>Cancel</Button>
+              <Button type="button" onClick={cancelEditing} disabled={busy}>Cancel</Button>
               <Button
                 type="submit"
                 variant="contained"
@@ -553,11 +554,11 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
               </Button>
             </>
           ) : editable ? (
-            <Button variant="contained" onClick={() => setEditing(true)}>
+            <Button type="button" variant="contained" onClick={() => setEditing(true)}>
               Edit profile
             </Button>
           ) : (
-            <Button onClick={onClose}>Close</Button>
+            <Button type="button" onClick={onClose}>Close</Button>
           )}
         </DialogActions>
       </Box>
