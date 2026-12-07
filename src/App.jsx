@@ -878,16 +878,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       ))
     );
 
-    return Array.from(new Set(
-      conversations
-        .filter((conversation) =>
-          conversation.peer?.id &&
-          !conversation.peer.is_deleted &&
-          !blockedPeerIds.has(conversation.peer.id)
-        )
-        .map((conversation) => conversation.peer.id)
-    )).sort().join("|");
-  }, [conversations, userBlocks, profile.id, loadingBlocks]);
+    return conversations
+      .filter((conversation) =>
+        conversation.id &&
+        conversation.id !== selectedId &&
+        conversation.peer?.id &&
+        !conversation.peer.is_deleted &&
+        !blockedPeerIds.has(conversation.peer.id)
+      )
+      .map((conversation) => conversation.id + ":" + conversation.peer.id)
+      .sort()
+      .join("|");
+  }, [conversations, userBlocks, profile.id, loadingBlocks, selectedId]);
 
   const sendTypingBroadcast = useCallback((isTyping, force = false) => {
     const channel = typingChannelRef.current;
@@ -1117,41 +1119,22 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     };
   }, [refreshConversations]);
 
-  // Publish online status once per signed-in account, rather than once per conversation.
-  // Supabase Presence is intentionally reserved for this slow-changing state.
-  useEffect(() => {
-    const channel = supabase.channel("user-status:" + profile.id, {
-      config: {
-        private: true,
-        presence: { key: profile.id }
-      }
-    });
-
-    channel.subscribe(async (status) => {
-      if (status !== "SUBSCRIBED") return;
-      try {
-        await channel.track({
-          user_id: profile.id,
-          online: true
-        });
-      } catch {
-        // The channel automatically reconnects; a fresh SUBSCRIBED event retries tracking.
-      }
-    });
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [profile.id]);
-
-  // Each contact's status is read from their single account-level Presence topic.
-  // A short offline debounce avoids flicker during Presence sync reconciliation.
+  // Keep a lightweight Presence connection for each conversation. The selected
+  // chat has its own combined Presence + Broadcast channel below.
   useEffect(() => {
     let active = true;
     const channels = [];
     const offlineTimers = new Map();
     const disconnectTimers = new Map();
-    const peerIds = presenceConversationKey ? presenceConversationKey.split("|") : [];
+    const conversationsToWatch = presenceConversationKey
+      ? presenceConversationKey.split("|").map((entry) => {
+          const separator = entry.indexOf(":");
+          return {
+            conversationId: entry.slice(0, separator),
+            peerId: entry.slice(separator + 1)
+          };
+        })
+      : [];
 
     const clearTimer = (map, peerId) => {
       const timer = map.get(peerId);
@@ -1159,28 +1142,34 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       map.delete(peerId);
     };
 
-    const markOnline = (peerId) => {
-      clearTimer(offlineTimers, peerId);
-      if (!active) return;
-      setOnlineUsers((current) => (
-        current[peerId] === true ? current : { ...current, [peerId]: true }
-      ));
-    };
+    const updatePresence = (channel, peerId, channelHealthy) => {
+      if (!active || !channelHealthy) return;
+      const entries = Object.values(channel.presenceState()).flat();
+      const isOnline = entries.some((entry) =>
+        entry.user_id === peerId && entry.online === true
+      );
 
-    const markOfflineSoon = (peerId, delay = 1400) => {
-      clearTimer(offlineTimers, peerId);
-      const timer = setTimeout(() => {
-        offlineTimers.delete(peerId);
-        if (!active) return;
+      if (isOnline) {
+        clearTimer(offlineTimers, peerId);
+        clearTimer(disconnectTimers, peerId);
         setOnlineUsers((current) => (
-          current[peerId] === false ? current : { ...current, [peerId]: false }
+          current[peerId] === true ? current : { ...current, [peerId]: true }
         ));
-      }, delay);
-      offlineTimers.set(peerId, timer);
+      } else {
+        clearTimer(offlineTimers, peerId);
+        const timer = setTimeout(() => {
+          offlineTimers.delete(peerId);
+          if (!active) return;
+          setOnlineUsers((current) => (
+            current[peerId] === false ? current : { ...current, [peerId]: false }
+          ));
+        }, 1400);
+        offlineTimers.set(peerId, timer);
+      }
     };
 
-    peerIds.forEach((peerId) => {
-      const channel = supabase.channel("user-status:" + peerId, {
+    conversationsToWatch.forEach(({ conversationId, peerId }) => {
+      const channel = supabase.channel("conversation:" + conversationId, {
         config: {
           private: true,
           presence: { key: profile.id }
@@ -1188,31 +1177,29 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       });
       let channelHealthy = false;
 
-      const syncOnlineStatus = () => {
-        if (!active || !channelHealthy) return;
-        const entries = Object.values(channel.presenceState()).flat();
-        const isOnline = entries.some((entry) =>
-          entry.user_id === peerId && entry.online === true
-        );
-
-        if (isOnline) {
-          clearTimer(disconnectTimers, peerId);
-          markOnline(peerId);
-        } else {
-          markOfflineSoon(peerId);
-        }
-      };
+      const sync = () => updatePresence(channel, peerId, channelHealthy);
 
       channel
-        .on("presence", { event: "sync" }, syncOnlineStatus)
-        .on("presence", { event: "join" }, syncOnlineStatus)
-        .on("presence", { event: "leave" }, syncOnlineStatus)
-        .subscribe((status) => {
+        .on("presence", { event: "sync" }, sync)
+        .on("presence", { event: "join" }, sync)
+        .on("presence", { event: "leave" }, sync)
+        .subscribe(async (status) => {
           if (!active) return;
           if (status === "SUBSCRIBED") {
             channelHealthy = true;
             clearTimer(disconnectTimers, peerId);
-            syncOnlineStatus();
+            try {
+              await channel.track({
+                user_id: profile.id,
+                online: true
+              });
+              sync();
+            } catch {
+              channelHealthy = false;
+              setOnlineUsers((current) => (
+                current[peerId] === false ? current : { ...current, [peerId]: false }
+              ));
+            }
           } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
             channelHealthy = false;
             clearTimer(disconnectTimers, peerId);
@@ -1222,7 +1209,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               setOnlineUsers((current) => (
                 current[peerId] === false ? current : { ...current, [peerId]: false }
               ));
-            }, 15000);
+            }, 12000);
             disconnectTimers.set(peerId, timer);
           }
         });
@@ -1461,10 +1448,24 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     const channel = supabase.channel("conversation:" + selectedId, {
       config: {
         private: true,
+        presence: { key: profile.id },
         broadcast: { ack: false }
       }
     });
     typingChannelRef.current = channel;
+
+    const syncSelectedPresence = () => {
+      if (!active) return;
+      const entries = Object.values(channel.presenceState()).flat();
+      const isPeerOnline = entries.some((entry) =>
+        entry.user_id === selectedPeerId && entry.online === true
+      );
+      setOnlineUsers((current) => (
+        current[selectedPeerId] === isPeerOnline
+          ? current
+          : { ...current, [selectedPeerId]: isPeerOnline }
+      ));
+    };
 
     const receiveTyping = ({ payload }) => {
       if (!active || payload?.user_id !== selectedPeerId) return;
@@ -1488,6 +1489,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     };
 
     channel
+      .on("presence", { event: "sync" }, syncSelectedPresence)
+      .on("presence", { event: "join" }, syncSelectedPresence)
+      .on("presence", { event: "leave" }, syncSelectedPresence)
       .on("broadcast", { event: "typing" }, receiveTyping)
       .on(
         "postgres_changes",
@@ -1510,15 +1514,33 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       .subscribe((status) => {
         if (!active) return;
         if (status === "SUBSCRIBED") {
-          typingReadyRef.current = true;
-          setTypingReady(true);
-          if (draftRef.current.trim() && typingActiveRef.current) {
-            sendTypingBroadcast(true, true);
+          try {
+            await channel.track({ user_id: profile.id, online: true });
+            if (!active) return;
+            syncSelectedPresence();
+            typingReadyRef.current = true;
+            setTypingReady(true);
+            if (draftRef.current.trim() && typingActiveRef.current) {
+              sendTypingBroadcast(true, true);
+            }
+          } catch {
+            if (active) {
+              typingReadyRef.current = false;
+              setTypingReady(false);
+              setPageError("Live conversation status could not be published. Reconnecting…");
+            }
           }
         } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
           typingReadyRef.current = false;
           setTypingReady(false);
           setPeerTyping(false);
+          if (selectedPeerId) {
+            setOnlineUsers((current) => (
+              current[selectedPeerId] === false
+                ? current
+                : { ...current, [selectedPeerId]: false }
+            ));
+          }
         }
       });
 
@@ -1885,7 +1907,20 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           <Stack direction="row" spacing={1} alignItems="center">
             <ColorModeButton colorMode={colorMode} onToggleColorMode={onToggleColorMode} />
             <Tooltip title="Settings">
-              <IconButton aria-label="Settings" onClick={() => setSettingsOpen(true)} size="small">
+              <IconButton
+                aria-label="Settings"
+                onClick={() => setSettingsOpen(true)}
+                sx={{
+                  width: 42,
+                  height: 42,
+                  minWidth: 42,
+                  minHeight: 42,
+                  flex: "0 0 42px",
+                  p: 1,
+                  borderRadius: "50%",
+                  boxSizing: "border-box"
+                }}
+              >
                 <SettingsOutlinedIcon />
               </IconButton>
             </Tooltip>
