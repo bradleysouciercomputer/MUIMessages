@@ -427,13 +427,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
     setAvatarFile(null);
     setRemoveAvatar(false);
     setError("");
-  }, [
-    open,
-    profileToShow?.id,
-    profileToShow?.display_name,
-    profileToShow?.bio,
-    profileToShow?.avatar_path
-  ]);
+  }, [open, profileToShow?.id]);
 
   useEffect(() => {
     if (!avatarFile) {
@@ -480,8 +474,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
     setError("");
   }
 
-  async function saveProfile(event) {
-    event.preventDefault();
+  async function saveProfile() {
     const cleanDisplayName = displayName.trim();
     const cleanBio = bio.trim();
 
@@ -565,10 +558,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
       fullWidth
       maxWidth="xs"
     >
-      <Box
-        component={editing ? "form" : "div"}
-        onSubmit={editing ? saveProfile : undefined}
-      >
+      <Box>
         <DialogTitle>Profile</DialogTitle>
         <DialogContent>
           <Stack spacing={2.5} alignItems="center" sx={{ pt: 1 }}>
@@ -679,8 +669,9 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
             <>
               <Button type="button" onClick={cancelEditing} disabled={busy}>Cancel</Button>
               <Button
-                type="submit"
+                type="button"
                 variant="contained"
+                onClick={saveProfile}
                 disabled={busy || !displayName.trim()}
               >
                 {busy ? "Saving…" : "Save"}
