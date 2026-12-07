@@ -421,6 +421,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
   useEffect(() => {
     if (!open || !profileToShow) return;
     setEditing(false);
+    setBusy(false);
     setDisplayName(profileToShow.display_name || "");
     setBio(profileToShow.bio || "");
     setAvatarFile(null);
@@ -564,7 +565,10 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
       fullWidth
       maxWidth="xs"
     >
-      <Box component="form" onSubmit={saveProfile}>
+      <Box
+        component={editing ? "form" : "div"}
+        onSubmit={editing ? saveProfile : undefined}
+      >
         <DialogTitle>Profile</DialogTitle>
         <DialogContent>
           <Stack spacing={2.5} alignItems="center" sx={{ pt: 1 }}>
@@ -687,7 +691,15 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
               <Button type="button" color="error" onClick={onRequestDelete}>
                 Delete account
               </Button>
-              <Button type="button" variant="contained" onClick={() => setEditing(true)}>
+              <Button
+                type="button"
+                variant="contained"
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setEditing(true);
+                }}
+              >
                 Edit profile
               </Button>
             </>
