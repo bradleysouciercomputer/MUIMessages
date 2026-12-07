@@ -29,7 +29,7 @@ import ForumOutlinedIcon from "@mui/icons-material/ForumOutlined";
 import LogoutIcon from "@mui/icons-material/Logout";
 import MoreVertIcon from "@mui/icons-material/MoreVert";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
-import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
+import DeleteIcon from "@mui/icons-material/Delete";
 import SendIcon from "@mui/icons-material/Send";
 import { supabase } from "./supabase";
 
@@ -1084,7 +1084,7 @@ function Messages({ profile, onSignOut }) {
           }}
           sx={{ color: "error.main" }}
         >
-          <DeleteOutlineIcon fontSize="small" sx={{ mr: 1.5 }} />
+          <DeleteIcon fontSize="small" sx={{ mr: 1.5 }} />
           Delete
         </MenuItem>
       </Menu>
