@@ -864,10 +864,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         !conversation.peer.is_deleted &&
         !blockedPeerIds.has(conversation.peer.id)
       )
+      .filter((conversation) => conversation.id !== selectedId)
       .map((conversation) => conversation.id + ":" + conversation.peer.id)
       .sort()
       .join("|");
-  }, [conversations, userBlocks, profile.id]);
+  }, [conversations, userBlocks, profile.id, selectedId]);
 
   const fetchConversationReads = useCallback(async (conversationId) => {
     const { data, error } = await supabase
@@ -1037,7 +1038,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     for (const { conversationId, peerId } of conversationsToWatch) {
       const channel = supabase.channel("conversation:" + conversationId, {
-        config: { private: true }
+        config: {
+          private: true,
+          presence: { key: profile.id }
+        }
       });
 
       const syncOnlineStatus = () => {
@@ -1310,23 +1314,36 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     }
 
     const channel = supabase.channel("conversation:" + selectedId, {
-      config: { private: true }
+      config: {
+        private: true,
+        presence: { key: profile.id }
+      }
     });
     typingChannelRef.current = channel;
 
-    const syncTyping = () => {
+    const syncPresence = () => {
       const presenceEntries = Object.values(channel.presenceState()).flat();
+      const isPeerOnline = presenceEntries.some((presence) =>
+        presence.user_id === selectedPeerId && presence.online === true
+      );
+
+      setOnlineUsers((current) => (
+        current[selectedPeerId] === isPeerOnline
+          ? current
+          : { ...current, [selectedPeerId]: isPeerOnline }
+      ));
+
       setPeerTyping(
         presenceEntries.some((presence) =>
-          presence.user_id !== profile.id && presence.typing === true
+          presence.user_id === selectedPeerId && presence.typing === true
         )
       );
     };
 
     channel
-      .on("presence", { event: "sync" }, syncTyping)
-      .on("presence", { event: "join" }, syncTyping)
-      .on("presence", { event: "leave" }, syncTyping)
+      .on("presence", { event: "sync" }, syncPresence)
+      .on("presence", { event: "join" }, syncPresence)
+      .on("presence", { event: "leave" }, syncPresence)
       .on(
         "postgres_changes",
         {
@@ -1350,12 +1367,22 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         if (status === "SUBSCRIBED") {
           try {
             await channel.track({ user_id: profile.id, online: true, typing: false });
-            if (active) setTypingReady(true);
+            if (active) {
+              syncPresence();
+              setTypingReady(true);
+            }
           } catch (trackError) {
             if (active) setPageError(trackError.message || "Typing indicators could not start.");
           }
         } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
           setTypingReady(false);
+          if (selectedPeerId) {
+            setOnlineUsers((current) => (
+              current[selectedPeerId]
+                ? { ...current, [selectedPeerId]: false }
+                : current
+            ));
+          }
           setPageError(error?.message || "The conversation's live status could not connect.");
         }
       });
@@ -1364,6 +1391,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       active = false;
       setTypingReady(false);
       setPeerTyping(false);
+      if (selectedPeerId) {
+        setOnlineUsers((current) => (
+          current[selectedPeerId]
+            ? { ...current, [selectedPeerId]: false }
+            : current
+        ));
+      }
       typingActiveRef.current = false;
       if (typingStopTimerRef.current) {
         clearTimeout(typingStopTimerRef.current);
@@ -1372,7 +1406,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       if (typingChannelRef.current === channel) typingChannelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [selectedId, profile.id, fetchConversationReads, conversationUnavailable, loadingBlocks]);
+  }, [selectedId, selectedPeerId, profile.id, fetchConversationReads, conversationUnavailable, loadingBlocks]);
 
   useEffect(() => {
     const channel = typingChannelRef.current;
@@ -2268,6 +2302,7 @@ export default function App() {
     setColorMode((current) => current === "light" ? "dark" : "light");
   }, []);
   const [session, setSession] = useState(null);
+  const [realtimeReady, setRealtimeReady] = useState(false);
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
   const [profileLoading, setProfileLoading] = useState(true);
@@ -2282,6 +2317,27 @@ export default function App() {
     const themeColor = document.querySelector('meta[name="theme-color"]');
     if (themeColor) themeColor.setAttribute("content", colorMode === "dark" ? "#121212" : "#1976d2");
   }, [colorMode]);
+
+  useEffect(() => {
+    let active = true;
+    if (!session?.access_token) {
+      setRealtimeReady(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setRealtimeReady(false);
+    supabase.realtime.setAuth(session.access_token).then(() => {
+      if (active) setRealtimeReady(true);
+    }).catch(() => {
+      if (active) setRealtimeReady(false);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [session?.access_token]);
 
   useEffect(() => {
     let active = true;
@@ -2344,7 +2400,7 @@ export default function App() {
 
   let appContent;
 
-  if (initializing || (session && profileLoading)) {
+  if (initializing || (session && (profileLoading || !realtimeReady))) {
     appContent = (
       <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center" }}>
         <CircularProgress />
