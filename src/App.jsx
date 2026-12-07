@@ -846,7 +846,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const conversationBlocked = blockedByMe || blockedByPeer;
   const peerAccountDeleted = Boolean(selectedPeer?.is_deleted);
   const conversationUnavailable = conversationBlocked || peerAccountDeleted;
-  const presencePeerIds = useMemo(() => {
+  const presencePeerKey = useMemo(() => {
     const blockedPeerIds = new Set(
       userBlocks.flatMap((block) => (
         block.blocker_id === profile.id
@@ -864,7 +864,8 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         !blockedPeerIds.has(conversation.peer.id)
       )
       .map((conversation) => conversation.peer.id))]
-      .sort();
+      .sort()
+      .join("|");
   }, [conversations, userBlocks, profile.id]);
 
   const fetchConversationReads = useCallback(async (conversationId) => {
@@ -1020,25 +1021,33 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
   useEffect(() => {
     let active = true;
-    const channels = [];
-
-    setOnlineUsers({});
-
-    const ownStatusChannel = supabase.channel("user-status:" + profile.id, {
+    const channel = supabase.channel("user-status:" + profile.id, {
       config: { private: true }
     });
-    channels.push(ownStatusChannel);
 
-    ownStatusChannel.subscribe(async (status) => {
+    channel.subscribe(async (status) => {
       if (!active || status !== "SUBSCRIBED") return;
       try {
-        await ownStatusChannel.track({ user_id: profile.id, online: true });
+        await channel.track({ user_id: profile.id, online: true });
       } catch {
         // Presence is supplementary; a status-channel failure should not interrupt messaging.
       }
     });
 
-    for (const peerId of presencePeerIds) {
+    return () => {
+      active = false;
+      supabase.removeChannel(channel);
+    };
+  }, [profile.id]);
+
+  useEffect(() => {
+    let active = true;
+    const channels = [];
+    const peerIds = presencePeerKey ? presencePeerKey.split("|") : [];
+
+    setOnlineUsers({});
+
+    for (const peerId of peerIds) {
       const channel = supabase.channel("user-status:" + peerId, {
         config: { private: true }
       });
@@ -1082,7 +1091,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       channels.forEach((channel) => supabase.removeChannel(channel));
       setOnlineUsers({});
     };
-  }, [profile.id, presencePeerIds]);
+  }, [profile.id, presencePeerKey]);
 
   useEffect(() => {
     let active = true;
