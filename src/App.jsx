@@ -979,7 +979,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
           )));
 
           if (updatedProfile.id === profile.id) {
-            onProfileUpdate(updatedProfile);
+            onProfileUpdate((current) => ({ ...current, ...updatedProfile }));
           }
         }
       )
