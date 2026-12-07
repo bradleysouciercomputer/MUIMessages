@@ -1426,7 +1426,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
           className="conversation-sidebar"
           sx={{ display: { xs: selectedId ? "none" : "flex", md: "flex" } }}
         >
-          <Box sx={{ px: 2, py: 2, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <Box className="conversation-sidebar-header" sx={{ px: 2, py: 2, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <Typography variant="h6">Messages</Typography>
             <Button size="small" startIcon={<AddIcon />} onClick={() => setNewMessageOpen(true)}>
               New
@@ -1488,7 +1488,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
         >
           {selectedConversation ? (
             <>
-              <Box sx={{ px: 2, py: 1.5, display: "flex", alignItems: "center", gap: 1.5 }}>
+              <Box className="chat-header" sx={{ px: 2, py: 1.5, display: "flex", alignItems: "center", gap: 1.5 }}>
                 <IconButton
                   aria-label="Back to conversations"
                   onClick={() => setSelectedId(null)}
@@ -1558,9 +1558,12 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                       return (
                         <Box
                           key={message.id}
+                          className={ownMessage
+                            ? "message-row message-row--outgoing"
+                            : "message-row message-row--incoming"}
                           sx={{
                             display: "flex",
-                            alignItems: "flex-end",
+                            alignItems: "center",
                             justifyContent: ownMessage ? "flex-end" : "flex-start",
                             gap: 0.75,
                             width: "100%"
@@ -1575,6 +1578,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                           )}
                           <Paper
                             elevation={0}
+                            className="message-bubble"
                             sx={{
                               maxWidth: "min(78%, 560px)",
                               minWidth: 0,
@@ -1621,9 +1625,10 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                     })}
                     {peerTyping && !conversationBlocked && (
                       <Box
+                        className="message-row message-row--incoming"
                         sx={{
                           display: "flex",
-                          alignItems: "flex-end",
+                          alignItems: "center",
                           justifyContent: "flex-start",
                           gap: 0.75,
                           width: "100%"
@@ -1663,7 +1668,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                   </Typography>
                 </Box>
               ) : (
-                <Box component="form" onSubmit={sendMessage} sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}>
+                <Box className="message-composer" component="form" onSubmit={sendMessage} sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}>
                   <TextField
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
