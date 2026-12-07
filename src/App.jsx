@@ -43,9 +43,58 @@ function initials(value) {
     .toUpperCase();
 }
 
-function avatarPublicUrl(path) {
-  if (!path) return undefined;
-  return supabase.storage.from("avatars").getPublicUrl(path).data.publicUrl;
+function useAvatarUrl(path) {
+  const [url, setUrl] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let refreshTimer = null;
+
+    async function loadSignedUrl() {
+      if (!path) {
+        setUrl("");
+        return;
+      }
+
+      const { data, error } = await supabase.storage
+        .from("avatars")
+        .createSignedUrl(path, 60);
+
+      if (!active) return;
+      setUrl(error ? "" : data?.signedUrl || "");
+      refreshTimer = setTimeout(loadSignedUrl, 45000);
+    }
+
+    loadSignedUrl().catch(() => {
+      if (active) setUrl("");
+    });
+
+    return () => {
+      active = false;
+      if (refreshTimer) clearTimeout(refreshTimer);
+    };
+  }, [path]);
+
+  return url;
+}
+
+function ProfileAvatar({ profile, sx }) {
+  const url = useAvatarUrl(profile?.avatar_path);
+  return (
+    <Avatar src={url || undefined} sx={sx}>
+      {initials(profile?.display_name || profile?.username)}
+    </Avatar>
+  );
+}
+
+function visibleProfileFor(profile, blocks, viewerId) {
+  if (!profile) return null;
+  const ownerBlockedViewer = blocks.some((block) =>
+    block.blocker_id === profile.id && block.blocked_id === viewerId
+  );
+  return ownerBlockedViewer
+    ? { id: profile.id, username: profile.username }
+    : profile;
 }
 
 function formatMessageTime(value) {
@@ -298,6 +347,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
   const [previewUrl, setPreviewUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const storedAvatarUrl = useAvatarUrl(profileToShow?.avatar_path);
 
   useEffect(() => {
     if (!open || !profileToShow) return;
@@ -328,7 +378,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
   if (!profileToShow) return null;
 
   const shownAvatar = previewUrl || (
-    removeAvatar ? undefined : avatarPublicUrl(profileToShow.avatar_path)
+    removeAvatar ? undefined : storedAvatarUrl || undefined
   );
 
   function choosePhoto(event) {
@@ -404,14 +454,14 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
       }
 
       const { data, error: updateError } = await supabase
-        .from("profiles")
+        .from("profile_details")
         .update({
           display_name: cleanDisplayName,
           bio: cleanBio,
           avatar_path: nextAvatarPath
         })
         .eq("id", profileToShow.id)
-        .select("id, username, display_name, bio, avatar_path, created_at")
+        .select("id, display_name, bio, avatar_path")
         .single();
 
       if (updateError) {
@@ -422,7 +472,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
         throw updateError;
       }
 
-      onSaved(data);
+      onSaved({ ...profileToShow, ...data });
 
       if (profileToShow.avatar_path && profileToShow.avatar_path !== nextAvatarPath) {
         await supabase.storage.from("avatars").remove([profileToShow.avatar_path]);
@@ -603,6 +653,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
   messagesRef.current = messages;
 
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
+  const selectedPeer = visibleProfileFor(selectedConversation?.peer, userBlocks, profile.id);
   const selectedPeerId = selectedConversation?.peer?.id || null;
   const blockedByMe = Boolean(selectedPeerId && userBlocks.some((block) =>
     block.blocker_id === profile.id && block.blocked_id === selectedPeerId
@@ -663,8 +714,9 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
     const otherIds = [...new Set(rows.map((row) => row.user_a === profile.id ? row.user_b : row.user_a))];
     const conversationIds = rows.map((row) => row.id);
 
-    const [profileResult, messageResult] = await Promise.all([
-      supabase.from("profiles").select("id, username, display_name, bio, avatar_path, created_at").in("id", otherIds),
+    const [profileResult, detailsResult, messageResult] = await Promise.all([
+      supabase.from("profiles").select("id, username").in("id", otherIds),
+      supabase.from("profile_details").select("id, display_name, bio, avatar_path").in("id", otherIds),
       supabase
         .from("messages")
         .select("id, conversation_id, sender_id, body, created_at, edited_at")
@@ -674,9 +726,11 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
     ]);
 
     if (profileResult.error) throw profileResult.error;
+    if (detailsResult.error) throw detailsResult.error;
     if (messageResult.error) throw messageResult.error;
 
     const profileById = new Map((profileResult.data || []).map((item) => [item.id, item]));
+    const detailsById = new Map((detailsResult.data || []).map((item) => [item.id, item]));
     const latestByConversation = {};
     for (const message of messageResult.data || []) {
       if (!latestByConversation[message.conversation_id]) {
@@ -686,7 +740,12 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
 
     setConversations(rows.map((row) => {
       const otherId = row.user_a === profile.id ? row.user_b : row.user_a;
-      return { ...row, peer: profileById.get(otherId) || null };
+      const identity = profileById.get(otherId);
+      const details = detailsById.get(otherId);
+      return {
+        ...row,
+        peer: identity ? { ...identity, ...(details || {}) } : null
+      };
     }));
     setLastMessages(latestByConversation);
     setLoadingConversations(false);
@@ -868,7 +927,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
       )
       .on(
         "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "profiles" },
+        { event: "UPDATE", schema: "public", table: "profile_details" },
         (payload) => {
           const updatedProfile = payload.new;
           if (!updatedProfile?.id) return;
@@ -1057,7 +1116,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
 
     const { data: target, error: profileError } = await supabase
       .from("profiles")
-      .select("id, username, display_name, bio, avatar_path, created_at")
+      .select("id, username")
       .eq("username", cleanUsername)
       .maybeSingle();
 
@@ -1283,9 +1342,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
               onClick={() => setProfileDialogProfile(profile)}
               size="small"
             >
-              <Avatar src={avatarPublicUrl(profile.avatar_path)} sx={{ width: 32, height: 32 }}>
-                {initials(profile.display_name)}
-              </Avatar>
+              <ProfileAvatar profile={profile} sx={{ width: 32, height: 32 }} />
             </IconButton>
             <Box sx={{ display: { xs: "none", sm: "block" } }}>
               <Typography variant="body2">{profile.display_name}</Typography>
@@ -1333,7 +1390,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
             ) : (
               <List disablePadding>
                 {sortedConversations.map((conversation) => {
-                  const peer = conversation.peer;
+                  const peer = visibleProfileFor(conversation.peer, userBlocks, profile.id);
                   const lastMessage = lastMessages[conversation.id];
                   return (
                     <ListItemButton
@@ -1343,12 +1400,10 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                       sx={{ px: 2, py: 1.5, alignItems: "flex-start" }}
                     >
                       <ListItemAvatar sx={{ minWidth: 48 }}>
-                        <Avatar src={avatarPublicUrl(peer?.avatar_path)}>
-                          {initials(peer?.display_name || peer?.username)}
-                        </Avatar>
+                        <ProfileAvatar profile={peer} />
                       </ListItemAvatar>
                       <ListItemText
-                        primary={peer?.display_name || "Unknown user"}
+                        primary={peer?.display_name || (peer?.username ? "@" + peer.username : "Unknown user")}
                         secondary={
                           lastMessage
                             ? (lastMessage.sender_id === profile.id ? "You: " : "") + lastMessage.body
@@ -1383,16 +1438,14 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
                 </IconButton>
                 <IconButton
                   aria-label={"View @" + (selectedConversation.peer?.username || "user") + " profile"}
-                  onClick={() => setProfileDialogProfile(selectedConversation.peer)}
+                  onClick={() => setProfileDialogProfile(selectedPeer)}
                   size="small"
                 >
-                  <Avatar src={avatarPublicUrl(selectedConversation.peer?.avatar_path)}>
-                    {initials(selectedConversation.peer?.display_name || selectedConversation.peer?.username)}
-                  </Avatar>
+                  <ProfileAvatar profile={selectedPeer} />
                 </IconButton>
                 <Box sx={{ minWidth: 0, flex: 1 }}>
                   <Typography variant="subtitle1">
-                    {selectedConversation.peer?.display_name || "Unknown user"}
+                    {selectedPeer?.display_name || (selectedPeer?.username ? "@" + selectedPeer.username : "Unknown user")}
                   </Typography>
                   <Typography
                     variant="caption"
@@ -1414,9 +1467,11 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
               <Divider />
               {conversationBlocked && (
                 <Alert severity="info" sx={{ borderRadius: 0 }}>
-                  {blockedByMe
-                    ? "You blocked this person. You can still view your existing messages, but neither of you can send new ones."
-                    : "This person has blocked you. You can still view your existing messages, but you can't send new ones."}
+                  {blockedByMe && blockedByPeer
+                    ? "You have both blocked each other. Your existing conversation remains visible, but neither of you can send new messages."
+                    : blockedByMe
+                      ? "You blocked this person. You can still view your existing messages, but neither of you can send new ones."
+                      : "This person has blocked you. Their profile details are hidden from you. You can still block them back, and existing messages remain visible."}
                 </Alert>
               )}
               <Box className="message-list">
@@ -1566,11 +1621,9 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
           <MenuItem onClick={() => requestBlockAction("unblock")}>
             Unblock @{selectedConversation?.peer?.username || "user"}
           </MenuItem>
-        ) : blockedByPeer ? (
-          <MenuItem disabled>This person has blocked you</MenuItem>
         ) : (
           <MenuItem onClick={() => requestBlockAction("block")}>
-            Block @{selectedConversation?.peer?.username || "user"}
+            {blockedByPeer ? "Block back @" : "Block @"}{selectedConversation?.peer?.username || "user"}
           </MenuItem>
         )}
       </Menu>
@@ -1744,17 +1797,20 @@ export default function App() {
 
     setProfileLoading(true);
     setProfileError("");
-    supabase
-      .from("profiles")
-      .select("id, username, display_name, bio, avatar_path, created_at")
-      .eq("id", session.user.id)
-      .single()
-      .then(({ data, error }) => {
-        if (!active) return;
-        if (error) setProfileError(error.message);
-        setProfile(data || null);
-        setProfileLoading(false);
-      });
+    Promise.all([
+      supabase.from("profiles").select("id, username").eq("id", session.user.id).single(),
+      supabase.from("profile_details").select("id, display_name, bio, avatar_path").eq("id", session.user.id).single()
+    ]).then(([identityResult, detailsResult]) => {
+      if (!active) return;
+      const error = identityResult.error || detailsResult.error;
+      if (error) setProfileError(error.message);
+      setProfile(
+        identityResult.data && detailsResult.data
+          ? { ...identityResult.data, ...detailsResult.data }
+          : null
+      );
+      setProfileLoading(false);
+    });
 
     return () => {
       active = false;
