@@ -1158,3 +1158,93 @@ create policy "Conversation members can send live status and typing"
     extension in ('presence', 'broadcast')
     and private.can_access_conversation_presence()
   );
+
+ 
+-- Private per-account preferences. The hide-online flag is never readable by other users.
+create table if not exists public.user_settings (
+  user_id uuid primary key references public.profiles(id) on delete cascade,
+  hide_online_status boolean not null default false,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.user_settings enable row level security;
+revoke all on public.user_settings from public, anon, authenticated;
+grant select, insert, update on public.user_settings to authenticated;
+
+drop policy if exists "Users can view their own settings" on public.user_settings;
+create policy "Users can view their own settings"
+  on public.user_settings for select to authenticated
+  using (
+    user_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles p
+      where p.id = (select auth.uid()) and p.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can create their own settings" on public.user_settings;
+create policy "Users can create their own settings"
+  on public.user_settings for insert to authenticated
+  with check (
+    user_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles p
+      where p.id = (select auth.uid()) and p.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can update their own settings" on public.user_settings;
+create policy "Users can update their own settings"
+  on public.user_settings for update to authenticated
+  using (
+    user_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles p
+      where p.id = (select auth.uid()) and p.is_deleted = false
+    )
+  )
+  with check (
+    user_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles p
+      where p.id = (select auth.uid()) and p.is_deleted = false
+    )
+  );
+
+insert into public.user_settings (user_id)
+select p.id from public.profiles p where p.is_deleted = false
+on conflict (user_id) do nothing;
+
+create or replace function private.initialize_user_settings()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $function$
+begin
+  insert into public.user_settings (user_id)
+  values (new.id)
+  on conflict (user_id) do nothing;
+  return new;
+end;
+$function$;
+
+revoke all on function private.initialize_user_settings() from public, anon, authenticated;
+drop trigger if exists on_profile_created_initialize_user_settings on public.profiles;
+create trigger on_profile_created_initialize_user_settings
+  after insert on public.profiles
+  for each row execute function private.initialize_user_settings();
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'user_settings'
+     ) then
+    alter publication supabase_realtime add table public.user_settings;
+  end if;
+end;
+$$;
