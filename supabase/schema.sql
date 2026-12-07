@@ -363,6 +363,39 @@ create policy "Conversation members can send their own messages"
     )
   );
 
+-- Editing also stops while either person has blocked the other.
+drop policy if exists "Users can edit their own messages" on public.messages;
+create policy "Users can edit their own messages"
+  on public.messages for update to authenticated
+  using (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+        and not exists (
+          select 1 from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  )
+  with check (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+        and not exists (
+          select 1 from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  );
+
 -- A block prevents typing presence in either direction.
 drop policy if exists "Conversation members can receive typing presence" on realtime.messages;
 create policy "Conversation members can receive typing presence"
