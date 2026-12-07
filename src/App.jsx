@@ -654,6 +654,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
 
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
   const selectedPeer = visibleProfileFor(selectedConversation?.peer, userBlocks, profile.id);
+  const profileForDialog = visibleProfileFor(profileDialogProfile, userBlocks, profile.id);
   const selectedPeerId = selectedConversation?.peer?.id || null;
   const blockedByMe = Boolean(selectedPeerId && userBlocks.some((block) =>
     block.blocker_id === profile.id && block.blocked_id === selectedPeerId
@@ -1592,7 +1593,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
 
       <ProfileDialog
         open={Boolean(profileDialogProfile)}
-        profile={profileDialogProfile}
+        profile={profileForDialog}
         editable={profileDialogProfile?.id === profile.id}
         onClose={() => setProfileDialogProfile(null)}
         onSaved={(updatedProfile) => {
