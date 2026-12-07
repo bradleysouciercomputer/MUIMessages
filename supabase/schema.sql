@@ -446,3 +446,101 @@ begin
   end if;
 end;
 $$;
+
+-- Editable public profiles.
+-- Only display_name, bio, and avatar_path can be changed by signed-in users.
+alter table public.profiles
+  add column if not exists bio text not null default '',
+  add column if not exists avatar_path text;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'profiles_bio_length'
+      and conrelid = 'public.profiles'::regclass
+  ) then
+    alter table public.profiles
+      add constraint profiles_bio_length
+      check (char_length(btrim(bio)) <= 280);
+  end if;
+end;
+$$;
+
+revoke update on table public.profiles from public, anon, authenticated;
+grant update (display_name, bio, avatar_path) on table public.profiles to authenticated;
+
+drop policy if exists "Users can update their own profile" on public.profiles;
+create policy "Users can update their own profile"
+  on public.profiles for update to authenticated
+  using (id = (select auth.uid()))
+  with check (id = (select auth.uid()));
+
+-- A trigger rejects username changes even when an update is executed outside
+-- the normal browser Data API permissions.
+create or replace function public.prevent_profile_username_change()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if new.username is distinct from old.username then
+    raise exception 'Usernames cannot be changed.'
+      using errcode = '23514';
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function public.prevent_profile_username_change() from public, anon, authenticated;
+drop trigger if exists prevent_profile_username_change on public.profiles;
+create trigger prevent_profile_username_change
+  before update of username on public.profiles
+  for each row
+  execute function public.prevent_profile_username_change();
+
+-- Profile pictures are public to display on profiles and in conversations.
+-- Upload and deletion are restricted to the signed-in user's own folder.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'avatars',
+  'avatars',
+  true,
+  5242880,
+  array['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+)
+on conflict (id) do update
+set public = excluded.public,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Users can upload their own profile avatars" on storage.objects;
+create policy "Users can upload their own profile avatars"
+  on storage.objects for insert to authenticated
+  with check (
+    bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+drop policy if exists "Users can delete their own profile avatars" on storage.objects;
+create policy "Users can delete their own profile avatars"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+-- Stream public profile edits to connected clients.
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'profiles'
+     ) then
+    alter publication supabase_realtime add table public.profiles;
+  end if;
+end;
+$$;
