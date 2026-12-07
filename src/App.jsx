@@ -418,7 +418,7 @@ function Messages({ profile, onSignOut }) {
         .from("messages")
         .select("id, conversation_id, sender_id, body, created_at")
         .eq("conversation_id", selectedId)
-        .order("created_at", { ascending: true })
+        .order("created_at", { ascending: false })
         .limit(500),
       fetchConversationReads(selectedId)
         .then((data) => ({ data }))
@@ -431,7 +431,7 @@ function Messages({ profile, onSignOut }) {
         return;
       }
 
-      const loadedMessages = messageResult.data || [];
+      const loadedMessages = (messageResult.data || []).reverse();
       setMessages(loadedMessages);
       if (readsResult.error) {
         setPageError(readsResult.error.message || "Could not load read receipts.");
