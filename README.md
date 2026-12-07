@@ -43,7 +43,7 @@ User records are created by an Auth trigger. The `profiles` table exposes only u
 
 ## Account deletion
 
-Users can permanently delete their accounts from their own profile dialog. The server verifies the signed-in user and requires the exact username as confirmation, removes all avatar files from that user's private Storage folder, then hard-deletes the Supabase Auth user. A database trigger removes profile details, blocks, and read receipts while preserving the username-only profile identity and every existing conversation/message. The username remains reserved. Deleted accounts cannot sign in, create conversations, send messages, edit messages, update read receipts, or use typing presence; other participants can still read the preserved conversation history.
+Users can permanently delete their accounts from their own profile dialog. The server verifies the signed-in user and requires the exact username as confirmation, removes all avatar files from that user's private Storage folder, then hard-deletes the Supabase Auth user. A database trigger removes profile details, blocks, and read receipts while preserving the username-only profile identity and every existing conversation/message. The username remains reserved. Deleted accounts cannot sign in, create conversations, send messages, edit messages, update read receipts, or publish online status and typing indicators; other participants can still read the preserved conversation history.
 
 ## GitHub Pages
 
