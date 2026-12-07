@@ -1285,10 +1285,12 @@ function Messages({ profile, onSignOut }) {
         open={Boolean(messageMenuAnchor)}
         onClose={closeMessageMenu}
       >
-        <MenuItem onClick={beginEditingMessage}>
-          <EditOutlinedIcon fontSize="small" sx={{ mr: 1.5 }} />
-          Edit
-        </MenuItem>
+        {!conversationBlocked && (
+          <MenuItem onClick={beginEditingMessage}>
+            <EditOutlinedIcon fontSize="small" sx={{ mr: 1.5 }} />
+            Edit
+          </MenuItem>
+        )}
         <MenuItem
           onClick={() => {
             setMessageMenuAnchor(null);
