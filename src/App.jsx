@@ -48,9 +48,9 @@ function useAvatarUrl(path) {
 
   useEffect(() => {
     let active = true;
-    let refreshTimer = null;
+    let objectUrl = null;
 
-    async function loadSignedUrl() {
+    async function loadAvatar() {
       if (!path) {
         setUrl("");
         return;
@@ -58,20 +58,25 @@ function useAvatarUrl(path) {
 
       const { data, error } = await supabase.storage
         .from("avatars")
-        .createSignedUrl(path, 60);
+        .download(path);
 
       if (!active) return;
-      setUrl(error ? "" : data?.signedUrl || "");
-      refreshTimer = setTimeout(loadSignedUrl, 45000);
+      if (error || !data) {
+        setUrl("");
+        return;
+      }
+
+      objectUrl = URL.createObjectURL(data);
+      setUrl(objectUrl);
     }
 
-    loadSignedUrl().catch(() => {
+    loadAvatar().catch(() => {
       if (active) setUrl("");
     });
 
     return () => {
       active = false;
-      if (refreshTimer) clearTimeout(refreshTimer);
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [path]);
 
@@ -759,6 +764,27 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
   }, [profile.id]);
 
   useEffect(() => {
+    const hiddenOwnerIds = new Set(
+      userBlocks
+        .filter((block) => block.blocked_id === profile.id)
+        .map((block) => block.blocker_id)
+    );
+    if (hiddenOwnerIds.size === 0) return;
+
+    setConversations((current) => current.map((conversation) => {
+      if (!conversation.peer || !hiddenOwnerIds.has(conversation.peer.id)) return conversation;
+      return {
+        ...conversation,
+        peer: {
+          id: conversation.peer.id,
+          username: conversation.peer.username,
+          detailsHidden: true
+        }
+      };
+    }));
+  }, [userBlocks, profile.id]);
+
+  useEffect(() => {
     let active = true;
     setLoadingBlocks(true);
     supabase
@@ -929,6 +955,10 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
               item.blocker_id === changed.blocker_id &&
               item.blocked_id === changed.blocked_id
             ) ? current : [...current, changed];
+          });
+
+          refreshConversations().catch((refreshError) => {
+            setPageError(refreshError.message || "Could not refresh the conversation list.");
           });
         }
       )
@@ -1213,7 +1243,13 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
   function requestBlockAction(action) {
     if (!selectedConversation?.peer) return;
     setBlockMenuAnchor(null);
-    setBlockDialogTarget({ action, peer: selectedConversation.peer });
+    setBlockDialogTarget({
+      action,
+      peer: {
+        id: selectedConversation.peer.id,
+        username: selectedConversation.peer.username
+      }
+    });
   }
 
   async function confirmBlockAction() {
