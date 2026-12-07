@@ -5,6 +5,7 @@ import {
   Box,
   Button,
   CircularProgress,
+  CssBaseline,
   Dialog,
   DialogActions,
   DialogContent,
@@ -31,6 +32,9 @@ import MoreVertIcon from "@mui/icons-material/MoreVert";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import DeleteIcon from "@mui/icons-material/Delete";
 import SendIcon from "@mui/icons-material/Send";
+import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
+import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
+import { createTheme, ThemeProvider } from "@mui/material/styles";
 import { supabase } from "./supabase";
 
 function initials(value) {
@@ -105,6 +109,22 @@ function TypingDots() {
   );
 }
 
+function ColorModeButton({ colorMode, onToggleColorMode }) {
+  const label = colorMode === "dark" ? "Switch to light mode" : "Switch to dark mode";
+
+  return (
+    <IconButton
+      size="small"
+      color="inherit"
+      aria-label={label}
+      title={label}
+      onClick={onToggleColorMode}
+    >
+      {colorMode === "dark" ? <LightModeOutlinedIcon /> : <DarkModeOutlinedIcon />}
+    </IconButton>
+  );
+}
+
 function visibleProfileFor(profile, blocks, viewerId) {
   if (!profile) return null;
   const ownerBlockedViewer = blocks.some((block) =>
@@ -128,7 +148,7 @@ function formatMessageTime(value) {
     : date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-function AuthScreen() {
+function AuthScreen({ colorMode, onToggleColorMode }) {
   const [mode, setMode] = useState("signin");
   const [displayName, setDisplayName] = useState("");
   const [username, setUsername] = useState("");
@@ -216,6 +236,9 @@ function AuthScreen() {
   return (
     <Box className="auth-screen">
       <Paper variant="outlined" className="auth-paper">
+        <Box sx={{ display: "flex", justifyContent: "flex-end", mb: 0.5 }}>
+          <ColorModeButton colorMode={colorMode} onToggleColorMode={onToggleColorMode} />
+        </Box>
         <Stack spacing={2.5}>
           <Stack spacing={1} alignItems="center">
             <Avatar sx={{ width: 48, height: 48 }}>
@@ -640,7 +663,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
   );
 }
 
-function Messages({ profile, onSignOut, onProfileUpdate }) {
+function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColorMode }) {
   const [conversations, setConversations] = useState([]);
   const [lastMessages, setLastMessages] = useState({});
   const [selectedId, setSelectedId] = useState(null);
@@ -1397,6 +1420,7 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
             MUI Messages
           </Typography>
           <Stack direction="row" spacing={1} alignItems="center">
+            <ColorModeButton colorMode={colorMode} onToggleColorMode={onToggleColorMode} />
             <IconButton
               aria-label="Open your profile"
               onClick={() => setProfileDialogProfile(profile)}
@@ -1872,11 +1896,32 @@ function Messages({ profile, onSignOut, onProfileUpdate }) {
 }
 
 export default function App() {
+  const [colorMode, setColorMode] = useState(() => {
+    try {
+      return window.localStorage.getItem("mui-messages-color-mode") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+  const theme = useMemo(() => createTheme({ palette: { mode: colorMode } }), [colorMode]);
+  const toggleColorMode = useCallback(() => {
+    setColorMode((current) => current === "light" ? "dark" : "light");
+  }, []);
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
   const [profileLoading, setProfileLoading] = useState(true);
   const [profileError, setProfileError] = useState("");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("mui-messages-color-mode", colorMode);
+    } catch {
+      // The selected mode still works for this session when storage is unavailable.
+    }
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    if (themeColor) themeColor.setAttribute("content", colorMode === "dark" ? "#121212" : "#1976d2");
+  }, [colorMode]);
 
   useEffect(() => {
     let active = true;
@@ -1937,18 +1982,18 @@ export default function App() {
     if (error) setProfileError(error.message);
   }
 
+  let appContent;
+
   if (initializing || (session && profileLoading)) {
-    return (
+    appContent = (
       <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center" }}>
         <CircularProgress />
       </Box>
     );
-  }
-
-  if (!session) return <AuthScreen />;
-
-  if (!profile) {
-    return (
+  } else if (!session) {
+    appContent = <AuthScreen colorMode={colorMode} onToggleColorMode={toggleColorMode} />;
+  } else if (!profile) {
+    appContent = (
       <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center", p: 2 }}>
         <Stack spacing={2} sx={{ width: "100%", maxWidth: 440 }}>
           <Alert severity="error">
@@ -1958,7 +2003,22 @@ export default function App() {
         </Stack>
       </Box>
     );
+  } else {
+    appContent = (
+      <Messages
+        profile={profile}
+        onSignOut={signOut}
+        onProfileUpdate={setProfile}
+        colorMode={colorMode}
+        onToggleColorMode={toggleColorMode}
+      />
+    );
   }
 
-  return <Messages profile={profile} onSignOut={signOut} onProfileUpdate={setProfile} />;
+  return (
+    <ThemeProvider theme={theme}>
+      <CssBaseline />
+      {appContent}
+    </ThemeProvider>
+  );
 }
