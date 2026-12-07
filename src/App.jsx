@@ -1511,11 +1511,12 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             });
         }
       )
-      .subscribe((status) => {
+      .subscribe(async (status) => {
         if (!active) return;
         if (status === "SUBSCRIBED") {
           try {
-            await channel.track({ user_id: profile.id, online: true });
+            const trackStatus = await channel.track({ user_id: profile.id, online: true });
+            if (trackStatus === "error") throw new Error("Presence tracking was rejected.");
             if (!active) return;
             syncSelectedPresence();
             typingReadyRef.current = true;
