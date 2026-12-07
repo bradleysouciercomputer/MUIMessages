@@ -2328,7 +2328,7 @@ export default function App() {
     }
 
     setRealtimeReady(false);
-    supabase.realtime.setAuth(session.access_token).then(() => {
+    Promise.resolve(supabase.realtime.setAuth(session.access_token)).then(() => {
       if (active) setRealtimeReady(true);
     }).catch(() => {
       if (active) setRealtimeReady(false);
