@@ -499,8 +499,8 @@ create trigger prevent_profile_username_change
   for each row
   execute function public.prevent_profile_username_change();
 
--- Profile pictures are public to display on profiles and in conversations.
--- Upload and deletion are restricted to the signed-in user's own folder.
+-- Initial avatar bucket declaration. The final security section converts it to private
+-- and applies block-aware download policies. Upload and deletion remain owner-only.
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
   'avatars',
@@ -539,7 +539,8 @@ create policy "Users can delete their own profile avatars"
     and (storage.foldername(name))[1] = (select auth.uid())::text
   );
 
--- Stream public profile edits to connected clients.
+-- Initial publication setup; the final security section replaces raw profile events
+-- with the block-aware profile_details publication.
 do $$
 begin
   if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
