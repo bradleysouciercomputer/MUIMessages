@@ -147,6 +147,14 @@ function ColorModeButton({ colorMode, onToggleColorMode }) {
 
 function visibleProfileFor(profile, blocks, viewerId) {
   if (!profile) return null;
+  if (profile.is_deleted) {
+    return {
+      id: profile.id,
+      username: profile.username,
+      is_deleted: true,
+      detailsHidden: false
+    };
+  }
   const ownerBlockedViewer = blocks.some((block) =>
     block.blocker_id === profile.id && block.blocked_id === viewerId
   );
@@ -399,7 +407,7 @@ function NewMessageDialog({ open, onClose, onStart }) {
   );
 }
 
-function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSaved }) {
+function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSaved, onRequestDelete }) {
   const [editing, setEditing] = useState(false);
   const [displayName, setDisplayName] = useState("");
   const [bio, setBio] = useState("");
@@ -639,7 +647,11 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
               </Stack>
             ) : (
               <Box sx={{ width: "100%" }}>
-                {profileToShow.detailsHidden ? (
+                {profileToShow.is_deleted ? (
+                  <Typography variant="body2" color="text.secondary" textAlign="center">
+                    This account was deleted. The existing conversation and its messages remain available.
+                  </Typography>
+                ) : profileToShow.detailsHidden ? (
                   <Typography variant="body2" color="text.secondary" textAlign="center">
                     Only this username is visible because this person has blocked you.
                   </Typography>
@@ -671,12 +683,81 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
               </Button>
             </>
           ) : editable ? (
-            <Button type="button" variant="contained" onClick={() => setEditing(true)}>
-              Edit profile
-            </Button>
+            <>
+              <Button type="button" color="error" onClick={onRequestDelete}>
+                Delete account
+              </Button>
+              <Button type="button" variant="contained" onClick={() => setEditing(true)}>
+                Edit profile
+              </Button>
+            </>
           ) : (
             <Button type="button" onClick={onClose}>Close</Button>
           )}
+        </DialogActions>
+      </Box>
+    </Dialog>
+  );
+}
+
+function DeleteAccountDialog({ open, username, busy, error, onClose, onConfirm }) {
+  const [confirmation, setConfirmation] = useState("");
+
+  useEffect(() => {
+    if (open) setConfirmation("");
+  }, [open]);
+
+  return (
+    <Dialog
+      open={open}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+      fullWidth
+      maxWidth="xs"
+    >
+      <Box
+        component="form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onConfirm(confirmation);
+        }}
+      >
+        <DialogTitle>Delete your account?</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2} sx={{ pt: 1 }}>
+            <Alert severity="warning">
+              This action is permanent and cannot be undone.
+            </Alert>
+            <Typography variant="body2" color="text.secondary">
+              Your login and email, display name, bio, profile photo, blocks, and read receipts will be deleted.
+              Your username will remain reserved, and your existing conversations and messages will remain
+              available to the other participants. You will not be able to sign in again or send new messages
+              from this account.
+            </Typography>
+            <TextField
+              autoFocus
+              fullWidth
+              label="Type your username to confirm"
+              value={confirmation}
+              onChange={(event) => setConfirmation(event.target.value)}
+              helperText={username ? "Enter " + username + " exactly." : "Enter your username exactly."}
+              autoComplete="off"
+              disabled={busy}
+            />
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button type="button" onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button
+            type="submit"
+            color="error"
+            variant="contained"
+            disabled={busy || confirmation !== username}
+          >
+            {busy ? "Deleting…" : "Delete account"}
+          </Button>
         </DialogActions>
       </Box>
     </Dialog>
@@ -710,6 +791,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [blockDialogTarget, setBlockDialogTarget] = useState(null);
   const [blockBusy, setBlockBusy] = useState(false);
   const [profileDialogProfile, setProfileDialogProfile] = useState(null);
+  const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState("");
   const endOfMessagesRef = useRef(null);
   const typingChannelRef = useRef(null);
   const typingStopTimerRef = useRef(null);
@@ -732,6 +816,8 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     block.blocker_id === selectedPeerId && block.blocked_id === profile.id
   ));
   const conversationBlocked = blockedByMe || blockedByPeer;
+  const peerAccountDeleted = Boolean(selectedPeer?.is_deleted);
+  const conversationUnavailable = conversationBlocked || peerAccountDeleted;
 
   const fetchConversationReads = useCallback(async (conversationId) => {
     const { data, error } = await supabase
@@ -785,7 +871,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     const conversationIds = rows.map((row) => row.id);
 
     const [profileResult, detailsResult, messageResult] = await Promise.all([
-      supabase.from("profiles").select("id, username").in("id", otherIds),
+      supabase.from("profiles").select("id, username, is_deleted").in("id", otherIds),
       supabase.from("profile_details").select("id, display_name, bio, avatar_path").in("id", otherIds),
       supabase
         .from("messages")
@@ -815,7 +901,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       return {
         ...row,
         peer: identity
-          ? { ...identity, ...(details || {}), detailsHidden: !details }
+          ? {
+              ...identity,
+              ...(identity.is_deleted ? {} : (details || {})),
+              detailsHidden: !identity.is_deleted && !details
+            }
           : null
       };
     }));
@@ -1040,6 +1130,37 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           }
         }
       )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "profiles" },
+        (payload) => {
+          const updatedIdentity = payload.new;
+          if (!updatedIdentity?.id) return;
+
+          if (updatedIdentity.is_deleted) {
+            const deletedPeer = {
+              id: updatedIdentity.id,
+              username: updatedIdentity.username,
+              is_deleted: true,
+              detailsHidden: false
+            };
+            setConversations((current) => current.map((conversation) => (
+              conversation.peer?.id === updatedIdentity.id
+                ? { ...conversation, peer: deletedPeer }
+                : conversation
+            )));
+            setProfileDialogProfile((current) =>
+              current?.id === updatedIdentity.id ? deletedPeer : current
+            );
+          } else {
+            setConversations((current) => current.map((conversation) => (
+              conversation.peer?.id === updatedIdentity.id
+                ? { ...conversation, peer: { ...conversation.peer, ...updatedIdentity } }
+                : conversation
+            )));
+          }
+        }
+      )
       .subscribe();
 
     return () => {
@@ -1055,7 +1176,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setTypingReady(false);
     typingActiveRef.current = false;
 
-    if (conversationBlocked) {
+    if (conversationUnavailable) {
       typingChannelRef.current = null;
       return undefined;
     }
@@ -1123,7 +1244,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       if (typingChannelRef.current === channel) typingChannelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [selectedId, profile.id, fetchConversationReads, conversationBlocked, loadingBlocks]);
+  }, [selectedId, profile.id, fetchConversationReads, conversationUnavailable, loadingBlocks]);
 
   useEffect(() => {
     const channel = typingChannelRef.current;
@@ -1213,7 +1334,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     const { data: target, error: profileError } = await supabase
       .from("profiles")
-      .select("id, username")
+      .select("id, username, is_deleted")
       .eq("username", cleanUsername)
       .maybeSingle();
 
@@ -1231,6 +1352,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     const existingResult = await findExisting();
     if (existingResult.error) throw existingResult.error;
+    if (target.is_deleted && !existingResult.data) {
+      throw new Error("That account has been deleted. You can only view conversations that already existed.");
+    }
 
     let conversation = existingResult.data;
     if (!conversation) {
@@ -1274,7 +1398,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   async function sendMessage(event) {
     event.preventDefault();
     const body = draft.trim();
-    if (!body || !selectedId || sending || loadingBlocks || conversationBlocked) return;
+    if (!body || !selectedId || sending || loadingBlocks || conversationUnavailable) return;
 
     setSending(true);
     setPageError("");
@@ -1431,6 +1555,27 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setDeleteBusy(false);
   }
 
+  async function confirmAccountDeletion(confirmation) {
+    if (confirmation !== profile.username || deleteAccountBusy) return;
+
+    setDeleteAccountBusy(true);
+    setDeleteAccountError("");
+    try {
+      const { error } = await supabase.functions.invoke("delete-account", {
+        body: { confirmation }
+      });
+      if (error) throw error;
+
+      // The Auth user has been permanently removed on the server. Clear only
+      // this browser's local session so the app returns to the sign-in screen.
+      const { error: signOutError } = await supabase.auth.signOut({ scope: "local" });
+      if (signOutError) throw signOutError;
+    } catch (deletionError) {
+      setDeleteAccountError(deletionError.message || "Your account could not be deleted. Please try again.");
+      setDeleteAccountBusy(false);
+    }
+  }
+
   return (
     <Box className="app-shell">
       <Box className="app-toolbar">
@@ -1513,9 +1658,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       <ListItemText
                         primary={peer?.display_name || (peer?.username ? "@" + peer.username : "Unknown user")}
                         secondary={
-                          lastMessage
-                            ? (lastMessage.sender_id === profile.id ? "You: " : "") + lastMessage.body
-                            : peer ? "@" + peer.username : "Conversation"
+                          peer?.is_deleted
+                            ? "Account deleted" + (lastMessage ? " · " + (lastMessage.sender_id === profile.id ? "You: " : "") + lastMessage.body : "")
+                            : lastMessage
+                              ? (lastMessage.sender_id === profile.id ? "You: " : "") + lastMessage.body
+                              : peer ? "@" + peer.username : "Conversation"
                         }
                         primaryTypographyProps={{ noWrap: true }}
                         secondaryTypographyProps={{ noWrap: true }}
@@ -1563,9 +1710,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     variant="caption"
                     color={conversationBlocked ? "text.secondary" : peerTyping ? "primary" : "text.secondary"}
                   >
-                    {conversationBlocked
-                      ? (blockedByMe ? "Blocked" : "You can't message this person")
-                      : peerTyping ? "typing…" : "@" + (selectedConversation.peer?.username || "unknown")}
+                    {peerAccountDeleted
+                      ? "Account deleted"
+                      : conversationBlocked
+                        ? (blockedByMe ? "Blocked" : "You can't message this person")
+                        : peerTyping ? "typing…" : "@" + (selectedConversation.peer?.username || "unknown")}
                   </Typography>
                 </Box>
                 <Tooltip title="Conversation options">
@@ -1581,7 +1730,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                 </Tooltip>
               </Box>
               <Divider />
-              {conversationBlocked && (
+              {peerAccountDeleted ? (
+                <Alert severity="info" sx={{ borderRadius: 0 }}>
+                  This account was deleted. Existing conversation history remains available, but no new messages can be sent.
+                </Alert>
+              ) : conversationBlocked ? (
                 <Alert severity="info" sx={{ borderRadius: 0 }}>
                   {blockedByMe && blockedByPeer
                     ? "You have both blocked each other. Your existing conversation remains visible, but neither of you can send new messages."
@@ -1589,7 +1742,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       ? "You blocked this person. You can still view your existing messages, but neither of you can send new ones."
                       : "This person has blocked you. Their profile details are hidden from you. You can still block them back, and existing messages remain visible."}
                 </Alert>
-              )}
+              ) : null}
               <Box className="message-list">
                 {loadingMessages ? (
                   <Box sx={{ display: "grid", placeItems: "center", flex: 1 }}>
@@ -1681,7 +1834,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                         </Box>
                       );
                     })}
-                    {peerTyping && !conversationBlocked && (
+                    {peerTyping && !conversationUnavailable && (
                       <Box
                         className="message-row message-row--incoming"
                         sx={{
@@ -1719,10 +1872,12 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               </Box>
 
               <Divider />
-              {conversationBlocked ? (
+              {conversationUnavailable ? (
                 <Box sx={{ p: 2 }}>
                   <Typography variant="body2" color="text.secondary" textAlign="center">
-                    Messaging is unavailable in this conversation.
+                    {peerAccountDeleted
+                      ? "This account has been deleted. You can still read the existing conversation."
+                      : "Messaging is unavailable in this conversation."}
                   </Typography>
                 </Box>
               ) : (
@@ -1772,6 +1927,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         profile={profileForDialog}
         editable={profileDialogProfile?.id === profile.id}
         onClose={() => setProfileDialogProfile(null)}
+        onRequestDelete={() => {
+          setProfileDialogProfile(null);
+          setDeleteAccountError("");
+          setDeleteAccountOpen(true);
+        }}
         onSaved={(updatedProfile) => {
           onProfileUpdate(updatedProfile);
           setProfileDialogProfile(updatedProfile);
@@ -1781,6 +1941,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               : conversation
           )));
         }}
+      />
+
+      <DeleteAccountDialog
+        open={deleteAccountOpen}
+        username={profile.username}
+        busy={deleteAccountBusy}
+        error={deleteAccountError}
+        onClose={() => setDeleteAccountOpen(false)}
+        onConfirm={confirmAccountDeletion}
       />
 
       <NewMessageDialog
@@ -1845,7 +2014,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         open={Boolean(messageMenuAnchor)}
         onClose={closeMessageMenu}
       >
-        {!conversationBlocked && (
+        {!conversationUnavailable && (
           <MenuItem onClick={beginEditingMessage}>
             <EditOutlinedIcon fontSize="small" sx={{ mr: 1.5 }} />
             Edit
@@ -1996,14 +2165,14 @@ export default function App() {
     setProfileLoading(true);
     setProfileError("");
     Promise.all([
-      supabase.from("profiles").select("id, username").eq("id", session.user.id).single(),
+      supabase.from("profiles").select("id, username, is_deleted").eq("id", session.user.id).single(),
       supabase.from("profile_details").select("id, display_name, bio, avatar_path").eq("id", session.user.id).single()
     ]).then(([identityResult, detailsResult]) => {
       if (!active) return;
       const error = identityResult.error || detailsResult.error;
       if (error) setProfileError(error.message);
       setProfile(
-        identityResult.data && detailsResult.data
+        identityResult.data && detailsResult.data && !identityResult.data.is_deleted
           ? { ...identityResult.data, ...detailsResult.data }
           : null
       );
