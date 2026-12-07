@@ -15,6 +15,8 @@ import {
   ListItemAvatar,
   ListItemButton,
   ListItemText,
+  Menu,
+  MenuItem,
   Paper,
   Stack,
   TextField,
@@ -25,6 +27,9 @@ import AddIcon from "@mui/icons-material/Add";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import ForumOutlinedIcon from "@mui/icons-material/ForumOutlined";
 import LogoutIcon from "@mui/icons-material/Logout";
+import MoreVertIcon from "@mui/icons-material/MoreVert";
+import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
+import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import SendIcon from "@mui/icons-material/Send";
 import { supabase } from "./supabase";
 
@@ -293,6 +298,13 @@ function Messages({ profile, onSignOut }) {
   const [peerTyping, setPeerTyping] = useState(false);
   const [typingReady, setTypingReady] = useState(false);
   const [conversationReads, setConversationReads] = useState({});
+  const [messageMenuAnchor, setMessageMenuAnchor] = useState(null);
+  const [messageActionTarget, setMessageActionTarget] = useState(null);
+  const [editingMessage, setEditingMessage] = useState(null);
+  const [editBody, setEditBody] = useState("");
+  const [editBusy, setEditBusy] = useState(false);
+  const [messageToDelete, setMessageToDelete] = useState(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const endOfMessagesRef = useRef(null);
   const typingChannelRef = useRef(null);
   const typingStopTimerRef = useRef(null);
@@ -357,7 +369,7 @@ function Messages({ profile, onSignOut }) {
       supabase.from("profiles").select("id, username, display_name").in("id", otherIds),
       supabase
         .from("messages")
-        .select("id, conversation_id, sender_id, body, created_at")
+        .select("id, conversation_id, sender_id, body, created_at, edited_at")
         .in("conversation_id", conversationIds)
         .order("created_at", { ascending: false })
         .limit(500)
@@ -416,7 +428,7 @@ function Messages({ profile, onSignOut }) {
     Promise.all([
       supabase
         .from("messages")
-        .select("id, conversation_id, sender_id, body, created_at")
+        .select("id, conversation_id, sender_id, body, created_at, edited_at")
         .eq("conversation_id", selectedId)
         .order("created_at", { ascending: false })
         .limit(500),
@@ -461,26 +473,50 @@ function Messages({ profile, onSignOut }) {
       .channel("messages-for-" + profile.id)
       .on(
         "postgres_changes",
-        { event: "INSERT", schema: "public", table: "messages" },
+        { event: "*", schema: "public", table: "messages" },
         (payload) => {
-          const incoming = payload.new;
-          setLastMessages((current) => ({
-            ...current,
-            [incoming.conversation_id]: incoming
-          }));
+          if (payload.eventType === "INSERT") {
+            const incoming = payload.new;
+            setLastMessages((current) => ({
+              ...current,
+              [incoming.conversation_id]: incoming
+            }));
 
-          if (incoming.conversation_id === selectedId) {
-            setMessages((current) =>
-              current.some((item) => item.id === incoming.id)
-                ? current
-                : [...current, incoming]
-            );
-            if (incoming.sender_id !== profile.id && document.visibilityState === "visible") {
-              markConversationRead(incoming.conversation_id).catch((error) => {
-                setPageError(error.message || "Could not update the read receipt.");
-              });
+            if (incoming.conversation_id === selectedId) {
+              setMessages((current) =>
+                current.some((item) => item.id === incoming.id)
+                  ? current
+                  : [...current, incoming]
+              );
+              if (incoming.sender_id !== profile.id && document.visibilityState === "visible") {
+                markConversationRead(incoming.conversation_id).catch((error) => {
+                  setPageError(error.message || "Could not update the read receipt.");
+                });
+              }
+            } else {
+              refreshConversations().catch((error) => setPageError(error.message));
             }
-          } else {
+            return;
+          }
+
+          if (payload.eventType === "UPDATE") {
+            const updated = payload.new;
+            setMessages((current) =>
+              current.map((item) => item.id === updated.id ? updated : item)
+            );
+            setLastMessages((current) => (
+              current[updated.conversation_id]?.id === updated.id
+                ? { ...current, [updated.conversation_id]: updated }
+                : current
+            ));
+            return;
+          }
+
+          if (payload.eventType === "DELETE") {
+            const deletedId = payload.old?.id;
+            if (deletedId) {
+              setMessages((current) => current.filter((item) => item.id !== deletedId));
+            }
             refreshConversations().catch((error) => setPageError(error.message));
           }
         }
@@ -712,7 +748,7 @@ function Messages({ profile, onSignOut }) {
         sender_id: profile.id,
         body
       })
-      .select("id, conversation_id, sender_id, body, created_at")
+      .select("id, conversation_id, sender_id, body, created_at, edited_at")
       .single();
 
     if (error) {
@@ -725,6 +761,81 @@ function Messages({ profile, onSignOut }) {
       setLastMessages((current) => ({ ...current, [selectedId]: data }));
     }
     setSending(false);
+  }
+
+  function openMessageMenu(event, message) {
+    setMessageActionTarget(message);
+    setMessageMenuAnchor(event.currentTarget);
+  }
+
+  function closeMessageMenu() {
+    setMessageMenuAnchor(null);
+  }
+
+  function beginEditingMessage() {
+    if (!messageActionTarget) return;
+    setEditingMessage(messageActionTarget);
+    setEditBody(messageActionTarget.body);
+    setMessageMenuAnchor(null);
+  }
+
+  async function saveEditedMessage(event) {
+    event.preventDefault();
+    const body = editBody.trim();
+    if (!body || !editingMessage || editBusy) return;
+
+    setEditBusy(true);
+    setPageError("");
+    const { data, error } = await supabase
+      .from("messages")
+      .update({ body })
+      .eq("id", editingMessage.id)
+      .eq("sender_id", profile.id)
+      .select("id, conversation_id, sender_id, body, created_at, edited_at")
+      .single();
+
+    if (error) {
+      setPageError(error.message || "Your message couldn't be edited.");
+    } else {
+      setMessages((current) =>
+        current.map((item) => item.id === data.id ? data : item)
+      );
+      setLastMessages((current) => (
+        current[data.conversation_id]?.id === data.id
+          ? { ...current, [data.conversation_id]: data }
+          : current
+      ));
+      setEditingMessage(null);
+      setEditBody("");
+      setMessageActionTarget(null);
+    }
+    setEditBusy(false);
+  }
+
+  async function confirmDeleteMessage() {
+    if (!messageToDelete || deleteBusy) return;
+
+    setDeleteBusy(true);
+    setPageError("");
+    const { data, error } = await supabase
+      .from("messages")
+      .delete()
+      .eq("id", messageToDelete.id)
+      .eq("sender_id", profile.id)
+      .select("id")
+      .single();
+
+    if (error || !data) {
+      setPageError(error?.message || "Your message couldn't be deleted.");
+    } else {
+      setMessages((current) => current.filter((item) => item.id !== messageToDelete.id));
+      setMessageToDelete(null);
+      setMessageActionTarget(null);
+      refreshConversations().catch((refreshError) => {
+        setPageError(refreshError.message || "The message was deleted, but the conversation list couldn't refresh.");
+      });
+    }
+    setDeleteBusy(false);
   }
 
   return (
@@ -865,14 +976,27 @@ function Messages({ profile, onSignOut }) {
                         key={message.id}
                         sx={{
                           display: "flex",
+                          alignItems: "flex-start",
                           justifyContent: ownMessage ? "flex-end" : "flex-start",
+                          gap: 0.5,
                           width: "100%"
                         }}
                       >
+                        {ownMessage && (
+                          <IconButton
+                            size="small"
+                            aria-label="Message actions"
+                            onClick={(event) => openMessageMenu(event, message)}
+                            sx={{ mt: 0.25, flexShrink: 0 }}
+                          >
+                            <MoreVertIcon fontSize="small" />
+                          </IconButton>
+                        )}
                         <Paper
                           elevation={0}
                           sx={{
                             maxWidth: "min(78%, 560px)",
+                            minWidth: 0,
                             px: 1.75,
                             py: 1,
                             bgcolor: ownMessage ? "primary.main" : "action.hover",
@@ -888,6 +1012,7 @@ function Messages({ profile, onSignOut }) {
                             sx={{ display: "block", textAlign: "right", opacity: 0.75, mt: 0.25 }}
                           >
                             {formatMessageTime(message.created_at)}
+                            {message.edited_at ? " · Edited" : ""}
                             {ownMessage && message.id === latestOwnMessage?.id
                               ? " · " + (latestOwnMessageIsRead ? "Read" : "Sent")
                               : ""}
@@ -942,6 +1067,94 @@ function Messages({ profile, onSignOut }) {
         onClose={() => setNewMessageOpen(false)}
         onStart={startConversation}
       />
+
+      <Menu
+        anchorEl={messageMenuAnchor}
+        open={Boolean(messageMenuAnchor)}
+        onClose={closeMessageMenu}
+      >
+        <MenuItem onClick={beginEditingMessage}>
+          <EditOutlinedIcon fontSize="small" sx={{ mr: 1.5 }} />
+          Edit
+        </MenuItem>
+        <MenuItem
+          onClick={() => {
+            setMessageMenuAnchor(null);
+            setMessageToDelete(messageActionTarget);
+          }}
+          sx={{ color: "error.main" }}
+        >
+          <DeleteOutlineIcon fontSize="small" sx={{ mr: 1.5 }} />
+          Delete
+        </MenuItem>
+      </Menu>
+
+      <Dialog
+        open={Boolean(editingMessage)}
+        onClose={() => {
+          if (!editBusy) {
+            setEditingMessage(null);
+            setEditBody("");
+          }
+        }}
+        fullWidth
+        maxWidth="sm"
+      >
+        <Box component="form" onSubmit={saveEditedMessage}>
+          <DialogTitle>Edit message</DialogTitle>
+          <DialogContent>
+            <TextField
+              autoFocus
+              fullWidth
+              multiline
+              minRows={2}
+              maxRows={8}
+              value={editBody}
+              onChange={(event) => setEditBody(event.target.value)}
+              inputProps={{ maxLength: 4000 }}
+              sx={{ mt: 1 }}
+            />
+          </DialogContent>
+          <DialogActions>
+            <Button
+              onClick={() => {
+                setEditingMessage(null);
+                setEditBody("");
+              }}
+              disabled={editBusy}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="contained" disabled={editBusy || !editBody.trim()}>
+              {editBusy ? "Saving…" : "Save"}
+            </Button>
+          </DialogActions>
+        </Box>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(messageToDelete)}
+        onClose={() => {
+          if (!deleteBusy) setMessageToDelete(null);
+        }}
+        fullWidth
+        maxWidth="xs"
+      >
+        <DialogTitle>Delete message?</DialogTitle>
+        <DialogContent>
+          <Typography color="text.secondary">
+            This message will be removed from the conversation for everyone.
+          </Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setMessageToDelete(null)} disabled={deleteBusy}>
+            Cancel
+          </Button>
+          <Button onClick={confirmDeleteMessage} color="error" variant="contained" disabled={deleteBusy}>
+            {deleteBusy ? "Deleting…" : "Delete"}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }
