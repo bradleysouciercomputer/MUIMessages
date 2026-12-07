@@ -292,3 +292,124 @@ create trigger set_message_edited_at
   before update of body on public.messages
   for each row
   execute function public.set_message_edited_at();
+
+
+-- User blocking.
+-- Each row represents a one-way block: blocker_id blocks blocked_id.
+create table if not exists public.user_blocks (
+  blocker_id uuid not null references public.profiles(id) on delete cascade,
+  blocked_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (blocker_id, blocked_id),
+  constraint user_blocks_distinct_users check (blocker_id <> blocked_id)
+);
+
+create index if not exists user_blocks_blocked_idx
+  on public.user_blocks (blocked_id, blocker_id);
+
+alter table public.user_blocks enable row level security;
+grant select, insert, delete on public.user_blocks to authenticated;
+
+create policy "Users can view blocks involving them"
+  on public.user_blocks for select to authenticated
+  using (
+    blocker_id = (select auth.uid())
+    or blocked_id = (select auth.uid())
+  );
+
+create policy "Users can block other users"
+  on public.user_blocks for insert to authenticated
+  with check (
+    blocker_id = (select auth.uid())
+    and blocked_id <> (select auth.uid())
+  );
+
+create policy "Users can unblock people they blocked"
+  on public.user_blocks for delete to authenticated
+  using (blocker_id = (select auth.uid()));
+
+-- Existing conversations remain readable, but new conversations cannot be
+-- created while either person has blocked the other.
+drop policy if exists "Users can start conversations they belong to" on public.conversations;
+create policy "Users can start conversations they belong to"
+  on public.conversations for insert to authenticated
+  with check (
+    ((select auth.uid()) = user_a or (select auth.uid()) = user_b)
+    and not exists (
+      select 1
+      from public.user_blocks b
+      where (b.blocker_id = user_a and b.blocked_id = user_b)
+         or (b.blocker_id = user_b and b.blocked_id = user_a)
+    )
+  );
+
+-- Enforce blocks at the database level so clients cannot bypass the UI.
+drop policy if exists "Conversation members can send their own messages" on public.messages;
+create policy "Conversation members can send their own messages"
+  on public.messages for insert to authenticated
+  with check (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+        and not exists (
+          select 1
+          from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  );
+
+-- A block prevents typing presence in either direction.
+drop policy if exists "Conversation members can receive typing presence" on realtime.messages;
+create policy "Conversation members can receive typing presence"
+  on realtime.messages for select to authenticated
+  using (
+    extension = 'presence'
+    and exists (
+      select 1
+      from public.conversations c
+      where ('conversation:' || c.id::text) = (select realtime.topic())
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+        and not exists (
+          select 1 from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  );
+
+drop policy if exists "Conversation members can send typing presence" on realtime.messages;
+create policy "Conversation members can send typing presence"
+  on realtime.messages for insert to authenticated
+  with check (
+    extension = 'presence'
+    and exists (
+      select 1
+      from public.conversations c
+      where ('conversation:' || c.id::text) = (select realtime.topic())
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+        and not exists (
+          select 1 from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  );
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'user_blocks'
+     ) then
+    alter publication supabase_realtime add table public.user_blocks;
+  end if;
+end;
+$$;
