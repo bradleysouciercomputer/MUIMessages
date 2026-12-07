@@ -1592,7 +1592,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
   useEffect(() => {
     endOfMessagesRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, peerTyping]);
+  }, [messages, peerTyping, localTypingActive, showOwnTypingIndicator]);
 
   const sortedConversations = useMemo(() => {
     return [...conversations].sort((first, second) => {
