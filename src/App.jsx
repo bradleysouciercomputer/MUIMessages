@@ -598,12 +598,7 @@ function Messages({ profile, onSignOut }) {
     setTypingReady(false);
     typingActiveRef.current = false;
 
-    const peerId = conversations.find((item) => item.id === selectedId)?.peer?.id;
-    const blocked = peerId && userBlocks.some((block) =>
-      (block.blocker_id === profile.id && block.blocked_id === peerId) ||
-      (block.blocker_id === peerId && block.blocked_id === profile.id)
-    );
-    if (blocked) {
+    if (conversationBlocked) {
       typingChannelRef.current = null;
       return undefined;
     }
@@ -671,7 +666,7 @@ function Messages({ profile, onSignOut }) {
       if (typingChannelRef.current === channel) typingChannelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [selectedId, profile.id, fetchConversationReads, conversations, userBlocks, loadingBlocks]);
+  }, [selectedId, profile.id, fetchConversationReads, conversationBlocked, loadingBlocks]);
 
   useEffect(() => {
     const channel = typingChannelRef.current;
