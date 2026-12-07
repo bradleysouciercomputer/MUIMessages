@@ -21,6 +21,8 @@ import {
   MenuItem,
   Paper,
   Stack,
+  Switch,
+  FormControlLabel,
   TextField,
   Toolbar,
   Tooltip,
@@ -36,6 +38,7 @@ import DeleteIcon from "@mui/icons-material/Delete";
 import SendIcon from "@mui/icons-material/Send";
 import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
 import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import { createTheme, ThemeProvider } from "@mui/material/styles";
 import { supabase } from "./supabase";
 
@@ -803,8 +806,17 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [newMessageOpen, setNewMessageOpen] = useState(false);
   const [pageError, setPageError] = useState("");
   const [peerTyping, setPeerTyping] = useState(false);
+  const [localTypingActive, setLocalTypingActive] = useState(false);
   const [typingReady, setTypingReady] = useState(false);
   const [onlineUsers, setOnlineUsers] = useState({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [showOwnTypingIndicator, setShowOwnTypingIndicator] = useState(() => {
+    try {
+      return window.localStorage.getItem("mui-messages-show-own-typing") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [conversationReads, setConversationReads] = useState({});
   const [messageMenuAnchor, setMessageMenuAnchor] = useState(null);
   const [messageActionTarget, setMessageActionTarget] = useState(null);
@@ -825,11 +837,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const endOfMessagesRef = useRef(null);
   const typingChannelRef = useRef(null);
   const typingStopTimerRef = useRef(null);
+  const typingHeartbeatTimerRef = useRef(null);
+  const peerTypingTimerRef = useRef(null);
   const typingActiveRef = useRef(false);
+  const typingReadyRef = useRef(false);
+  const typingBroadcastStateRef = useRef(false);
+  const draftRef = useRef(draft);
   const selectedIdRef = useRef(selectedId);
   const messagesRef = useRef(messages);
   selectedIdRef.current = selectedId;
   messagesRef.current = messages;
+  draftRef.current = draft;
+  typingReadyRef.current = typingReady;
 
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
   const selectedPeer = visibleProfileFor(selectedConversation?.peer, userBlocks, profile.id);
@@ -847,6 +866,8 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const peerAccountDeleted = Boolean(selectedPeer?.is_deleted);
   const conversationUnavailable = conversationBlocked || peerAccountDeleted;
   const presenceConversationKey = useMemo(() => {
+    if (loadingBlocks) return "";
+
     const blockedPeerIds = new Set(
       userBlocks.flatMap((block) => (
         block.blocker_id === profile.id
@@ -857,18 +878,85 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       ))
     );
 
-    return conversations
-      .filter((conversation) =>
-        conversation.id &&
-        conversation.peer?.id &&
-        !conversation.peer.is_deleted &&
-        !blockedPeerIds.has(conversation.peer.id)
-      )
-      .filter((conversation) => conversation.id !== selectedId)
-      .map((conversation) => conversation.id + ":" + conversation.peer.id)
-      .sort()
-      .join("|");
-  }, [conversations, userBlocks, profile.id, selectedId]);
+    return Array.from(new Set(
+      conversations
+        .filter((conversation) =>
+          conversation.peer?.id &&
+          !conversation.peer.is_deleted &&
+          !blockedPeerIds.has(conversation.peer.id)
+        )
+        .map((conversation) => conversation.peer.id)
+    )).sort().join("|");
+  }, [conversations, userBlocks, profile.id, loadingBlocks]);
+
+  const sendTypingBroadcast = useCallback((isTyping, force = false) => {
+    const channel = typingChannelRef.current;
+    if (!channel || !typingReadyRef.current) return;
+    if (!force && typingBroadcastStateRef.current === isTyping) return;
+
+    typingBroadcastStateRef.current = isTyping;
+    Promise.resolve(channel.send({
+      type: "broadcast",
+      event: "typing",
+      payload: {
+        user_id: profile.id,
+        typing: isTyping,
+        sent_at: Date.now()
+      }
+    })).then((status) => {
+      if (status === "error" && typingBroadcastStateRef.current === isTyping) {
+        typingBroadcastStateRef.current = null;
+      }
+    }).catch(() => {
+      if (typingBroadcastStateRef.current === isTyping) {
+        typingBroadcastStateRef.current = null;
+      }
+    });
+  }, [profile.id]);
+
+  const stopLocalTyping = useCallback(() => {
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    if (typingHeartbeatTimerRef.current) {
+      clearTimeout(typingHeartbeatTimerRef.current);
+      typingHeartbeatTimerRef.current = null;
+    }
+    typingActiveRef.current = false;
+    setLocalTypingActive(false);
+    sendTypingBroadcast(false);
+  }, [sendTypingBroadcast]);
+
+  const handleDraftChange = useCallback((nextDraft) => {
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
+
+    if (!nextDraft.trim()) {
+      stopLocalTyping();
+      return;
+    }
+
+    setLocalTypingActive(true);
+    if (!typingActiveRef.current) {
+      typingActiveRef.current = true;
+      sendTypingBroadcast(true);
+
+      const scheduleHeartbeat = () => {
+        typingHeartbeatTimerRef.current = setTimeout(() => {
+          if (!typingActiveRef.current) return;
+          sendTypingBroadcast(true, true);
+          scheduleHeartbeat();
+        }, 2500);
+      };
+      scheduleHeartbeat();
+    }
+
+    if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+    typingStopTimerRef.current = setTimeout(() => {
+      stopLocalTyping();
+    }, 750);
+  }, [sendTypingBroadcast, stopLocalTyping]);
 
   const fetchConversationReads = useCallback(async (conversationId) => {
     const { data, error } = await supabase
@@ -1008,6 +1096,14 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   }, [profile.id]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem("mui-messages-show-own-typing", String(showOwnTypingIndicator));
+    } catch {
+      // The setting still applies for this session when storage is unavailable.
+    }
+  }, [showOwnTypingIndicator]);
+
+  useEffect(() => {
     let active = true;
     setLoadingConversations(true);
     refreshConversations().catch((error) => {
@@ -1021,84 +1117,126 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     };
   }, [refreshConversations]);
 
+  // Publish online status once per signed-in account, rather than once per conversation.
+  // Supabase Presence is intentionally reserved for this slow-changing state.
+  useEffect(() => {
+    const channel = supabase.channel("user-status:" + profile.id, {
+      config: {
+        private: true,
+        presence: { key: profile.id }
+      }
+    });
+
+    channel.subscribe(async (status) => {
+      if (status !== "SUBSCRIBED") return;
+      try {
+        await channel.track({
+          user_id: profile.id,
+          online: true
+        });
+      } catch {
+        // The channel automatically reconnects; a fresh SUBSCRIBED event retries tracking.
+      }
+    });
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [profile.id]);
+
+  // Each contact's status is read from their single account-level Presence topic.
+  // A short offline debounce avoids flicker during Presence sync reconciliation.
   useEffect(() => {
     let active = true;
     const channels = [];
-    const conversationsToWatch = presenceConversationKey
-      ? presenceConversationKey.split("|").map((entry) => {
-          const separator = entry.indexOf(":");
-          return {
-            conversationId: entry.slice(0, separator),
-            peerId: entry.slice(separator + 1)
-          };
-        })
-      : [];
+    const offlineTimers = new Map();
+    const disconnectTimers = new Map();
+    const peerIds = presenceConversationKey ? presenceConversationKey.split("|") : [];
 
-    setOnlineUsers({});
+    const clearTimer = (map, peerId) => {
+      const timer = map.get(peerId);
+      if (timer) clearTimeout(timer);
+      map.delete(peerId);
+    };
 
-    for (const { conversationId, peerId } of conversationsToWatch) {
-      const channel = supabase.channel("conversation:" + conversationId, {
+    const markOnline = (peerId) => {
+      clearTimer(offlineTimers, peerId);
+      if (!active) return;
+      setOnlineUsers((current) => (
+        current[peerId] === true ? current : { ...current, [peerId]: true }
+      ));
+    };
+
+    const markOfflineSoon = (peerId, delay = 1400) => {
+      clearTimer(offlineTimers, peerId);
+      const timer = setTimeout(() => {
+        offlineTimers.delete(peerId);
+        if (!active) return;
+        setOnlineUsers((current) => (
+          current[peerId] === false ? current : { ...current, [peerId]: false }
+        ));
+      }, delay);
+      offlineTimers.set(peerId, timer);
+    };
+
+    peerIds.forEach((peerId) => {
+      const channel = supabase.channel("user-status:" + peerId, {
         config: {
           private: true,
           presence: { key: profile.id }
         }
       });
+      let channelHealthy = false;
 
       const syncOnlineStatus = () => {
+        if (!active || !channelHealthy) return;
         const entries = Object.values(channel.presenceState()).flat();
         const isOnline = entries.some((entry) =>
           entry.user_id === peerId && entry.online === true
         );
 
-        if (!active) return;
-        setOnlineUsers((current) => (
-          current[peerId] === isOnline
-            ? current
-            : { ...current, [peerId]: isOnline }
-        ));
+        if (isOnline) {
+          clearTimer(disconnectTimers, peerId);
+          markOnline(peerId);
+        } else {
+          markOfflineSoon(peerId);
+        }
       };
 
       channel
         .on("presence", { event: "sync" }, syncOnlineStatus)
         .on("presence", { event: "join" }, syncOnlineStatus)
         .on("presence", { event: "leave" }, syncOnlineStatus)
-        .subscribe(async (status) => {
+        .subscribe((status) => {
           if (!active) return;
           if (status === "SUBSCRIBED") {
-            try {
-              // Use the same conversation-scoped Presence channel and RLS rules
-              // as typing. The online field stays true when typing changes.
-              await channel.track({
-                user_id: profile.id,
-                online: true,
-                typing: false
-              });
-              syncOnlineStatus();
-            } catch {
-              if (active) {
-                setOnlineUsers((current) => (
-                  current[peerId]
-                    ? { ...current, [peerId]: false }
-                    : current
-                ));
-              }
-            }
-          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-            setOnlineUsers((current) => (
-              current[peerId]
-                ? { ...current, [peerId]: false }
-                : current
-            ));
+            channelHealthy = true;
+            clearTimer(disconnectTimers, peerId);
+            syncOnlineStatus();
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+            channelHealthy = false;
+            clearTimer(disconnectTimers, peerId);
+            const timer = setTimeout(() => {
+              disconnectTimers.delete(peerId);
+              if (!active || channelHealthy) return;
+              setOnlineUsers((current) => (
+                current[peerId] === false ? current : { ...current, [peerId]: false }
+              ));
+            }, 15000);
+            disconnectTimers.set(peerId, timer);
           }
         });
 
       channels.push(channel);
-    }
+    });
 
     return () => {
       active = false;
       channels.forEach((channel) => supabase.removeChannel(channel));
-      setOnlineUsers({});
+      offlineTimers.forEach((timer) => clearTimeout(timer));
+      disconnectTimers.forEach((timer) => clearTimeout(timer));
+      offlineTimers.clear();
+      disconnectTimers.clear();
     };
   }, [profile.id, presenceConversationKey]);
 
@@ -1301,49 +1439,56 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   }, [profile.id, selectedId, refreshConversations, markConversationRead, onProfileUpdate]);
 
   useEffect(() => {
-    if (!selectedId || loadingBlocks) return undefined;
-
     let active = true;
     setPeerTyping(false);
     setTypingReady(false);
+    typingReadyRef.current = false;
     typingActiveRef.current = false;
+    typingBroadcastStateRef.current = false;
 
-    if (conversationUnavailable) {
+    if (peerTypingTimerRef.current) {
+      clearTimeout(peerTypingTimerRef.current);
+      peerTypingTimerRef.current = null;
+    }
+
+    if (!selectedId || loadingBlocks || conversationUnavailable) {
       typingChannelRef.current = null;
-      return undefined;
+      return () => {
+        active = false;
+      };
     }
 
     const channel = supabase.channel("conversation:" + selectedId, {
       config: {
         private: true,
-        presence: { key: profile.id }
+        broadcast: { ack: false }
       }
     });
     typingChannelRef.current = channel;
 
-    const syncPresence = () => {
-      const presenceEntries = Object.values(channel.presenceState()).flat();
-      const isPeerOnline = presenceEntries.some((presence) =>
-        presence.user_id === selectedPeerId && presence.online === true
-      );
+    const receiveTyping = ({ payload }) => {
+      if (!active || payload?.user_id !== selectedPeerId) return;
 
-      setOnlineUsers((current) => (
-        current[selectedPeerId] === isPeerOnline
-          ? current
-          : { ...current, [selectedPeerId]: isPeerOnline }
-      ));
-
-      setPeerTyping(
-        presenceEntries.some((presence) =>
-          presence.user_id === selectedPeerId && presence.typing === true
-        )
-      );
+      if (payload.typing === true) {
+        setPeerTyping(true);
+        if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
+        // A missed stop event (for example, a closed laptop) must not leave
+        // the other person's typing indicator stuck forever.
+        peerTypingTimerRef.current = setTimeout(() => {
+          peerTypingTimerRef.current = null;
+          if (active) setPeerTyping(false);
+        }, 6500);
+      } else if (payload.typing === false) {
+        if (peerTypingTimerRef.current) {
+          clearTimeout(peerTypingTimerRef.current);
+          peerTypingTimerRef.current = null;
+        }
+        setPeerTyping(false);
+      }
     };
 
     channel
-      .on("presence", { event: "sync" }, syncPresence)
-      .on("presence", { event: "join" }, syncPresence)
-      .on("presence", { event: "leave" }, syncPresence)
+      .on("broadcast", { event: "typing" }, receiveTyping)
       .on(
         "postgres_changes",
         {
@@ -1362,92 +1507,71 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             });
         }
       )
-      .subscribe(async (status, error) => {
+      .subscribe((status) => {
         if (!active) return;
         if (status === "SUBSCRIBED") {
-          try {
-            await channel.track({ user_id: profile.id, online: true, typing: false });
-            if (active) {
-              syncPresence();
-              setTypingReady(true);
-            }
-          } catch (trackError) {
-            if (active) setPageError(trackError.message || "Typing indicators could not start.");
+          typingReadyRef.current = true;
+          setTypingReady(true);
+          if (draftRef.current.trim() && typingActiveRef.current) {
+            sendTypingBroadcast(true, true);
           }
-        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          typingReadyRef.current = false;
           setTypingReady(false);
-          if (selectedPeerId) {
-            setOnlineUsers((current) => (
-              current[selectedPeerId]
-                ? { ...current, [selectedPeerId]: false }
-                : current
-            ));
-          }
-          setPageError(error?.message || "The conversation's live status could not connect.");
+          setPeerTyping(false);
         }
       });
 
+    const stopWhenHidden = () => {
+      if (document.visibilityState === "hidden") stopLocalTyping();
+    };
+    document.addEventListener("visibilitychange", stopWhenHidden);
+
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", stopWhenHidden);
+      if (typingBroadcastStateRef.current === true) {
+        channel.send({
+          type: "broadcast",
+          event: "typing",
+          payload: {
+            user_id: profile.id,
+            typing: false,
+            sent_at: Date.now()
+          }
+        });
+      }
+      typingReadyRef.current = false;
       setTypingReady(false);
       setPeerTyping(false);
-      if (selectedPeerId) {
-        setOnlineUsers((current) => (
-          current[selectedPeerId]
-            ? { ...current, [selectedPeerId]: false }
-            : current
-        ));
+      if (peerTypingTimerRef.current) {
+        clearTimeout(peerTypingTimerRef.current);
+        peerTypingTimerRef.current = null;
       }
-      typingActiveRef.current = false;
       if (typingStopTimerRef.current) {
         clearTimeout(typingStopTimerRef.current);
         typingStopTimerRef.current = null;
       }
+      if (typingHeartbeatTimerRef.current) {
+        clearTimeout(typingHeartbeatTimerRef.current);
+        typingHeartbeatTimerRef.current = null;
+      }
+      typingActiveRef.current = false;
+      typingBroadcastStateRef.current = false;
+      setLocalTypingActive(false);
       if (typingChannelRef.current === channel) typingChannelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [selectedId, selectedPeerId, profile.id, fetchConversationReads, conversationUnavailable, loadingBlocks]);
-
-  useEffect(() => {
-    const channel = typingChannelRef.current;
-    if (!channel || !selectedId || !typingReady) return undefined;
-
-    if (typingStopTimerRef.current) {
-      clearTimeout(typingStopTimerRef.current);
-      typingStopTimerRef.current = null;
-    }
-
-    if (!draft.trim()) {
-      if (typingActiveRef.current) {
-        typingActiveRef.current = false;
-        channel.track({ user_id: profile.id, online: true, typing: false }).catch((error) => {
-          setPageError(error.message || "Typing status could not be updated.");
-        });
-      }
-      return undefined;
-    }
-
-    if (!typingActiveRef.current) {
-      typingActiveRef.current = true;
-      channel.track({ user_id: profile.id, online: true, typing: true }).catch((error) => {
-        setPageError(error.message || "Typing status could not be updated.");
-      });
-    }
-
-    const timer = setTimeout(() => {
-      typingActiveRef.current = false;
-      typingStopTimerRef.current = null;
-      channel.track({ user_id: profile.id, online: true, typing: false }).catch((error) => {
-        setPageError(error.message || "Typing status could not be updated.");
-      });
-    }, 1400);
-    typingStopTimerRef.current = timer;
-
-    return () => {
-      clearTimeout(timer);
-      if (typingStopTimerRef.current === timer) typingStopTimerRef.current = null;
-    };
-  }, [draft, selectedId, typingReady, profile.id]);
+  }, [
+    selectedId,
+    selectedPeerId,
+    profile.id,
+    fetchConversationReads,
+    conversationUnavailable,
+    loadingBlocks,
+    sendTypingBroadcast,
+    stopLocalTyping
+  ]);
 
   useEffect(() => {
     const handleVisibilityChange = () => {
@@ -1562,6 +1686,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     const body = draft.trim();
     if (!body || !selectedId || sending || loadingBlocks || conversationUnavailable) return;
 
+    stopLocalTyping();
     setSending(true);
     setPageError("");
     const { data, error } = await supabase
@@ -1759,6 +1884,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           </Typography>
           <Stack direction="row" spacing={1} alignItems="center">
             <ColorModeButton colorMode={colorMode} onToggleColorMode={onToggleColorMode} />
+            <Tooltip title="Settings">
+              <IconButton aria-label="Settings" onClick={() => setSettingsOpen(true)} size="small">
+                <SettingsOutlinedIcon />
+              </IconButton>
+            </Tooltip>
             <Tooltip title="Open your profile">
               <IconButton
                 aria-label="Open your profile"
@@ -2053,6 +2183,38 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                         </Paper>
                       </Box>
                     )}
+                    {showOwnTypingIndicator && localTypingActive && !conversationUnavailable && (
+                      <Box
+                        className="message-row message-row--outgoing"
+                        sx={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "flex-end",
+                          gap: 0.75,
+                          width: "100%"
+                        }}
+                        aria-label="You are typing"
+                      >
+                        <Paper
+                          elevation={0}
+                          className="typing-message-bubble"
+                          sx={{
+                            minWidth: 68,
+                            px: 1.75,
+                            py: 1.35,
+                            bgcolor: "action.hover",
+                            color: "text.secondary"
+                          }}
+                        >
+                          <TypingDots />
+                        </Paper>
+                        <ProfileAvatar
+                          profile={profile}
+                          avatarUrl={ownMessageAvatarUrl}
+                          sx={{ width: 32, height: 32, flexShrink: 0 }}
+                        />
+                      </Box>
+                    )}
                   </>
                 )}
                 <div ref={endOfMessagesRef} />
@@ -2071,7 +2233,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                 <Box className="message-composer" component="form" onSubmit={sendMessage} sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}>
                   <TextField
                     value={draft}
-                    onChange={(event) => setDraft(event.target.value)}
+                    onChange={(event) => handleDraftChange(event.target.value)}
                     placeholder="Write a message"
                     multiline
                     maxRows={4}
@@ -2144,6 +2306,34 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         onClose={() => setNewMessageOpen(false)}
         onStart={startConversation}
       />
+
+      <Dialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        fullWidth
+        maxWidth="xs"
+      >
+        <DialogTitle>Settings</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1} sx={{ pt: 1 }}>
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={showOwnTypingIndicator}
+                  onChange={(event) => setShowOwnTypingIndicator(event.target.checked)}
+                />
+              }
+              label="Show my typing indicator"
+            />
+            <Typography variant="body2" color="text.secondary">
+              Display the typing animation beside your own avatar while you write a message.
+            </Typography>
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setSettingsOpen(false)}>Close</Button>
+        </DialogActions>
+      </Dialog>
 
       <Menu
         anchorEl={blockMenuAnchor}
