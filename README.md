@@ -10,7 +10,7 @@ A deliberately small messaging site built with the standard MUI Material compone
 - Send and receive text messages in real time
 - Edit or delete your own messages
 - Block or unblock people from a conversation
-- Blocking prevents new messages and typing indicators in either direction
+- Blocking prevents new messages, message edits, and typing indicators in either direction
 - Live updates when either participant edits or deletes a message
 - Live typing indicators in open conversations
 - Live read receipts for the latest outgoing message (Sent / Read)
@@ -36,7 +36,7 @@ In the Supabase dashboard, open Authentication > URL Configuration. Set the Site
 
 The SQL in supabase/schema.sql documents the MUIMessages database. It creates profiles, one-to-one conversations, messages, per-user conversation read positions, and user blocks, with row-level security on every exposed table. Realtime is enabled for messages, read positions, and block changes. Typing uses private Realtime Presence channels; database policies allow only the two conversation participants to publish or receive presence, unless either person has blocked the other.
 
-Profile rows are created by an Auth trigger. The app can read usernames and display names after sign-in; it cannot read other users' email addresses. Conversation and message policies restrict reads and writes to conversation participants, and messages can only be sent using the signed-in user's own ID. Users can edit or delete only messages they sent; the update grant is limited to the message body, and edit timestamps are set by a database trigger. Users can see block records involving themselves, create blocks only as the blocker, and remove only blocks they created. Database policies prevent new conversations and message sends in either direction while a block exists. Existing conversation history remains readable. Read-position policies let both participants see receipt status, while each user can only create or update their own read position. The mark-as-read RPC runs as the caller and continues to obey those row-level security policies.
+Profile rows are created by an Auth trigger. The app can read usernames and display names after sign-in; it cannot read other users' email addresses. Conversation and message policies restrict reads and writes to conversation participants, and messages can only be sent using the signed-in user's own ID. Users can edit or delete only messages they sent; the update grant is limited to the message body, and edit timestamps are set by a database trigger. Users can see block records involving themselves, create blocks only as the blocker, and remove only blocks they created. Database policies prevent new conversations, message sends, and message edits in either direction while a block exists. Either person can still delete their own old messages, and existing conversation history remains readable. Read-position policies let both participants see receipt status, while each user can only create or update their own read position. The mark-as-read RPC runs as the caller and continues to obey those row-level security policies.
 
 ## GitHub Pages
 
