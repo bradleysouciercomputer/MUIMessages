@@ -434,7 +434,7 @@ function NewMessageDialog({ open, onClose, onStart }) {
   );
 }
 
-function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSaved, onRequestDelete }) {
+function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSaved }) {
   const [editing, setEditing] = useState(false);
   const [displayName, setDisplayName] = useState("");
   const [bio, setBio] = useState("");
@@ -706,9 +706,6 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
             </>
           ) : editable ? (
             <>
-              <Button type="button" color="error" onClick={onRequestDelete}>
-                Delete account
-              </Button>
               <Button
                 type="button"
                 variant="contained"
@@ -817,6 +814,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       return false;
     }
   });
+  const [hideOnlineStatus, setHideOnlineStatus] = useState(true);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState("");
   const [conversationReads, setConversationReads] = useState({});
   const [messageMenuAnchor, setMessageMenuAnchor] = useState(null);
   const [messageActionTarget, setMessageActionTarget] = useState(null);
@@ -851,6 +852,74 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   messagesRef.current = messages;
   draftRef.current = draft;
   typingReadyRef.current = typingReady;
+
+
+  useEffect(() => {
+    let active = true;
+    setSettingsLoaded(false);
+    setSettingsError("");
+
+    async function loadSettings() {
+      const { data, error } = await supabase
+        .from("user_settings")
+        .select("hide_online_status")
+        .eq("user_id", profile.id)
+        .maybeSingle();
+
+      if (error) throw error;
+
+      let settings = data;
+      if (!settings) {
+        const { data: created, error: createError } = await supabase
+          .from("user_settings")
+          .upsert({ user_id: profile.id }, { onConflict: "user_id" })
+          .select("hide_online_status")
+          .single();
+        if (createError) throw createError;
+        settings = created;
+      }
+
+      if (!active) return;
+      setHideOnlineStatus(Boolean(settings.hide_online_status));
+      setSettingsLoaded(true);
+    }
+
+    loadSettings().catch((error) => {
+      if (!active) return;
+      // Fail closed: do not publish Presence if the privacy preference cannot be read.
+      setHideOnlineStatus(true);
+      setSettingsError(error.message || "Your privacy settings could not be loaded.");
+      setSettingsLoaded(true);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [profile.id]);
+
+  useEffect(() => {
+    const channel = supabase
+      .channel("user-settings-" + profile.id)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "user_settings",
+          filter: "user_id=eq." + profile.id
+        },
+        (payload) => {
+          if (typeof payload.new?.hide_online_status === "boolean") {
+            setHideOnlineStatus(payload.new.hide_online_status);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [profile.id]);
 
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
   const selectedPeer = visibleProfileFor(selectedConversation?.peer, userBlocks, profile.id);
@@ -1128,6 +1197,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     const channels = [];
     const offlineTimers = new Map();
     const disconnectTimers = new Map();
+    if (!settingsLoaded) {
+      return () => {
+        active = false;
+      };
+    }
     const conversationsToWatch = presenceConversationKey
       ? presenceConversationKey.split("|").map((entry) => {
           const separator = entry.indexOf(":");
@@ -1191,11 +1265,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             channelHealthy = true;
             clearTimer(disconnectTimers, peerId);
             try {
-              const trackStatus = await channel.track({
-                user_id: profile.id,
-                online: true
-              });
-              if (trackStatus === "error") throw new Error("Presence tracking was rejected.");
+              if (!hideOnlineStatus) {
+                const trackStatus = await channel.track({
+                  user_id: profile.id,
+                  online: true
+                });
+                if (trackStatus === "error") throw new Error("Presence tracking was rejected.");
+              }
               sync();
             } catch {
               channelHealthy = false;
@@ -1228,7 +1304,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       offlineTimers.clear();
       disconnectTimers.clear();
     };
-  }, [profile.id, presenceConversationKey]);
+  }, [profile.id, presenceConversationKey, hideOnlineStatus, settingsLoaded]);
 
   useEffect(() => {
     let active = true;
@@ -1441,7 +1517,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       peerTypingTimerRef.current = null;
     }
 
-    if (!selectedId || loadingBlocks || conversationUnavailable) {
+    if (!selectedId || !settingsLoaded || loadingBlocks || conversationUnavailable) {
       typingChannelRef.current = null;
       return () => {
         active = false;
@@ -1536,8 +1612,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         if (!active) return;
         if (status === "SUBSCRIBED") {
           try {
-            const trackStatus = await channel.track({ user_id: profile.id, online: true });
-            if (trackStatus === "error") throw new Error("Presence tracking was rejected.");
+            if (!hideOnlineStatus) {
+              const trackStatus = await channel.track({ user_id: profile.id, online: true });
+              if (trackStatus === "error") throw new Error("Presence tracking was rejected.");
+            }
             if (!active) return;
             syncSelectedPresence();
             typingReadyRef.current = true;
@@ -1626,7 +1704,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     conversationUnavailable,
     loadingBlocks,
     sendTypingBroadcast,
-    stopLocalTyping
+    stopLocalTyping,
+    hideOnlineStatus,
+    settingsLoaded
   ]);
 
   useEffect(() => {
@@ -1896,6 +1976,28 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       });
     }
     setDeleteBusy(false);
+  }
+
+  async function updateHideOnlineStatus(nextValue) {
+    if (!settingsLoaded || settingsSaving) return;
+    const previousValue = hideOnlineStatus;
+    setHideOnlineStatus(nextValue);
+    setSettingsSaving(true);
+    setSettingsError("");
+
+    const { error } = await supabase
+      .from("user_settings")
+      .upsert({
+        user_id: profile.id,
+        hide_online_status: nextValue,
+        updated_at: new Date().toISOString()
+      }, { onConflict: "user_id" });
+
+    if (error) {
+      setHideOnlineStatus(previousValue);
+      setSettingsError(error.message || "Your privacy setting could not be saved.");
+    }
+    setSettingsSaving(false);
   }
 
   async function confirmAccountDeletion(confirmation) {
@@ -2345,11 +2447,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         profile={profileForDialog}
         editable={profileDialogProfile?.id === profile.id}
         onClose={() => setProfileDialogProfile(null)}
-        onRequestDelete={() => {
-          setProfileDialogProfile(null);
-          setDeleteAccountError("");
-          setDeleteAccountOpen(true);
-        }}
         onSaved={(updatedProfile) => {
           onProfileUpdate(updatedProfile);
           setProfileDialogProfile(updatedProfile);
@@ -2384,12 +2481,21 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       >
         <DialogTitle>Settings</DialogTitle>
         <DialogContent>
-          <Stack spacing={1} sx={{ pt: 1 }}>
+          <Stack spacing={1.25} sx={{ pt: 1 }}>
+            {settingsError && <Alert severity="warning">{settingsError}</Alert>}
             <FormControlLabel
               control={
                 <Switch
                   checked={showOwnTypingIndicator}
-                  onChange={(event) => setShowOwnTypingIndicator(event.target.checked)}
+                  onChange={(event) => {
+                    const nextValue = event.target.checked;
+                    setShowOwnTypingIndicator(nextValue);
+                    try {
+                      window.localStorage.setItem("mui-messages-show-own-typing", String(nextValue));
+                    } catch {
+                      // The display preference still applies for this session.
+                    }
+                  }}
                 />
               }
               label="Show my typing indicator"
@@ -2397,6 +2503,38 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             <Typography variant="body2" color="text.secondary">
               Display the typing animation beside your own avatar while you write a message.
             </Typography>
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={hideOnlineStatus}
+                  disabled={!settingsLoaded || settingsSaving}
+                  onChange={(event) => updateHideOnlineStatus(event.target.checked)}
+                />
+              }
+              label="Hide online status"
+            />
+            <Typography variant="body2" color="text.secondary">
+              Other people won't see your online indicator or Online label. You can still see their statuses.
+              Your typing activity may still be visible while you're actively typing.
+            </Typography>
+            <Divider sx={{ my: 1 }} />
+            <Stack spacing={0.75}>
+              <Typography variant="subtitle2">Account</Typography>
+              <Typography variant="body2" color="text.secondary">
+                Permanently delete your account and its profile information.
+              </Typography>
+              <Button
+                color="error"
+                variant="outlined"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setDeleteAccountError("");
+                  setDeleteAccountOpen(true);
+                }}
+              >
+                Delete account
+              </Button>
+            </Stack>
           </Stack>
         </DialogContent>
         <DialogActions>
