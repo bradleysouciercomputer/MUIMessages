@@ -1092,11 +1092,10 @@ create policy "Users can block other users"
 -- deleting the Auth user. Keep this grant limited to the public identity columns.
 grant select (id, username, is_deleted) on table public.profiles to service_role;
 
--- Conversation-scoped Presence is shared by typing and online indicators.
--- A private, non-exposed SECURITY DEFINER helper keeps Realtime authorization
--- independent of the viewer's table grants while enforcing the same relationship
--- checks: the signed-in user is a participant, both accounts are active, and no
--- block exists in either direction.
+-- Typing is short-lived and uses Broadcast on the private conversation topic.
+-- Online status uses one account-level Presence topic per account, avoiding a
+-- separate Presence track for every conversation. These authorization helpers
+-- remain in the non-exposed private schema and enforce active-account and block rules.
 create schema if not exists private authorization postgres;
 revoke all on schema private from public, anon, authenticated;
 grant usage on schema private to authenticated;
@@ -1131,26 +1130,106 @@ as $function$
   );
 $function$;
 
+create or replace function private.can_read_user_status_presence()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $function$
+  with topic_user as (
+    select substring(
+      (select realtime.topic())
+      from '^user-status:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$'
+    ) as target_id
+  )
+  select exists (
+    select 1
+    from topic_user t
+    join public.profiles viewer
+      on viewer.id = (select auth.uid())
+     and viewer.is_deleted = false
+    join public.profiles target
+      on target.id = t.target_id::uuid
+     and target.is_deleted = false
+    where
+      target.id = viewer.id
+      or (
+        exists (
+          select 1
+          from public.conversations c
+          where (c.user_a = viewer.id and c.user_b = target.id)
+             or (c.user_b = viewer.id and c.user_a = target.id)
+        )
+        and not exists (
+          select 1
+          from public.user_blocks b
+          where (b.blocker_id = viewer.id and b.blocked_id = target.id)
+             or (b.blocker_id = target.id and b.blocked_id = viewer.id)
+        )
+      )
+  );
+$function$;
+
+create or replace function private.can_publish_user_status_presence()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $function$
+  with topic_user as (
+    select substring(
+      (select realtime.topic())
+      from '^user-status:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$'
+    ) as target_id
+  )
+  select exists (
+    select 1
+    from topic_user t
+    join public.profiles owner_profile
+      on owner_profile.id = (select auth.uid())
+     and owner_profile.is_deleted = false
+    where owner_profile.id = t.target_id::uuid
+  );
+$function$;
+
 revoke all on function private.can_access_conversation_presence() from public, anon, authenticated;
+revoke all on function private.can_read_user_status_presence() from public, anon, authenticated;
+revoke all on function private.can_publish_user_status_presence() from public, anon, authenticated;
 grant execute on function private.can_access_conversation_presence() to authenticated;
+grant execute on function private.can_read_user_status_presence() to authenticated;
+grant execute on function private.can_publish_user_status_presence() to authenticated;
 
 drop policy if exists "Conversation members can receive typing presence" on realtime.messages;
-create policy "Conversation members can receive typing presence"
+drop policy if exists "Conversation members can send typing presence" on realtime.messages;
+drop policy if exists "Conversation peers can receive online status" on realtime.messages;
+drop policy if exists "Users can publish their own online status" on realtime.messages;
+
+create policy "Conversation members can receive typing broadcasts"
+  on realtime.messages for select to authenticated
+  using (
+    extension = 'broadcast'
+    and private.can_access_conversation_presence()
+  );
+
+create policy "Conversation members can send typing broadcasts"
+  on realtime.messages for insert to authenticated
+  with check (
+    extension = 'broadcast'
+    and private.can_access_conversation_presence()
+  );
+
+create policy "Conversation partners can read online status"
   on realtime.messages for select to authenticated
   using (
     extension = 'presence'
-    and private.can_access_conversation_presence()
+    and private.can_read_user_status_presence()
   );
 
-drop policy if exists "Conversation members can send typing presence" on realtime.messages;
-create policy "Conversation members can send typing presence"
+create policy "Users can publish their own online status"
   on realtime.messages for insert to authenticated
   with check (
     extension = 'presence'
-    and private.can_access_conversation_presence()
+    and private.can_publish_user_status_presence()
   );
-
--- Retire the earlier per-user topic policies; all live status now uses the
--- existing conversation:<id> Presence topic.
-drop policy if exists "Conversation peers can receive online status" on realtime.messages;
-drop policy if exists "Users can publish their own online status" on realtime.messages;
