@@ -290,7 +290,48 @@ function Messages({ profile, onSignOut }) {
   const [sending, setSending] = useState(false);
   const [newMessageOpen, setNewMessageOpen] = useState(false);
   const [pageError, setPageError] = useState("");
+  const [peerTyping, setPeerTyping] = useState(false);
+  const [typingReady, setTypingReady] = useState(false);
+  const [conversationReads, setConversationReads] = useState({});
   const endOfMessagesRef = useRef(null);
+  const typingChannelRef = useRef(null);
+  const typingStopTimerRef = useRef(null);
+  const typingActiveRef = useRef(false);
+  const selectedIdRef = useRef(selectedId);
+  const messagesRef = useRef(messages);
+  selectedIdRef.current = selectedId;
+  messagesRef.current = messages;
+
+  const fetchConversationReads = useCallback(async (conversationId) => {
+    const { data, error } = await supabase
+      .from("conversation_reads")
+      .select("user_id, last_read_at")
+      .eq("conversation_id", conversationId);
+
+    if (error) throw error;
+
+    const readMap = {};
+    for (const read of data || []) {
+      readMap[read.user_id] = read;
+    }
+    return readMap;
+  }, []);
+
+  const markConversationRead = useCallback(async (conversationId) => {
+    if (document.visibilityState !== "visible") return;
+
+    const { data, error } = await supabase.rpc("mark_conversation_read", {
+      p_conversation_id: conversationId
+    });
+
+    if (error) throw error;
+    if (data && selectedIdRef.current === conversationId) {
+      setConversationReads((current) => ({
+        ...current,
+        [profile.id]: { user_id: profile.id, last_read_at: data }
+      }));
+    }
+  }, [profile.id]);
 
   const refreshConversations = useCallback(async () => {
     setPageError("");
@@ -359,6 +400,8 @@ function Messages({ profile, onSignOut }) {
     let active = true;
     if (!selectedId) {
       setMessages([]);
+      setConversationReads({});
+      setPeerTyping(false);
       setLoadingMessages(false);
       return () => {
         active = false;
@@ -366,28 +409,52 @@ function Messages({ profile, onSignOut }) {
     }
 
     setMessages([]);
+    setConversationReads({});
     setDraft("");
     setLoadingMessages(true);
-    supabase
-      .from("messages")
-      .select("id, conversation_id, sender_id, body, created_at")
-      .eq("conversation_id", selectedId)
-      .order("created_at", { ascending: true })
-      .limit(500)
-      .then(({ data, error }) => {
-        if (!active) return;
-        if (error) {
-          setPageError(error.message);
-        } else {
-          setMessages(data || []);
-        }
+
+    Promise.all([
+      supabase
+        .from("messages")
+        .select("id, conversation_id, sender_id, body, created_at")
+        .eq("conversation_id", selectedId)
+        .order("created_at", { ascending: true })
+        .limit(500),
+      fetchConversationReads(selectedId)
+        .then((data) => ({ data }))
+        .catch((error) => ({ error }))
+    ]).then(([messageResult, readsResult]) => {
+      if (!active) return;
+      if (messageResult.error) {
+        setPageError(messageResult.error.message);
         setLoadingMessages(false);
-      });
+        return;
+      }
+
+      const loadedMessages = messageResult.data || [];
+      setMessages(loadedMessages);
+      if (readsResult.error) {
+        setPageError(readsResult.error.message || "Could not load read receipts.");
+      } else {
+        setConversationReads(readsResult.data);
+      }
+      setLoadingMessages(false);
+
+      if (loadedMessages.length > 0 && document.visibilityState === "visible") {
+        markConversationRead(selectedId).catch((error) => {
+          if (active) setPageError(error.message || "Could not update the read receipt.");
+        });
+      }
+    }).catch((error) => {
+      if (!active) return;
+      setPageError(error.message || "Could not load messages.");
+      setLoadingMessages(false);
+    });
 
     return () => {
       active = false;
     };
-  }, [selectedId]);
+  }, [selectedId, fetchConversationReads, markConversationRead]);
 
   useEffect(() => {
     const channel = supabase
@@ -408,6 +475,11 @@ function Messages({ profile, onSignOut }) {
                 ? current
                 : [...current, incoming]
             );
+            if (incoming.sender_id !== profile.id && document.visibilityState === "visible") {
+              markConversationRead(incoming.conversation_id).catch((error) => {
+                setPageError(error.message || "Could not update the read receipt.");
+              });
+            }
           } else {
             refreshConversations().catch((error) => setPageError(error.message));
           }
@@ -418,7 +490,138 @@ function Messages({ profile, onSignOut }) {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [profile.id, selectedId, refreshConversations]);
+  }, [profile.id, selectedId, refreshConversations, markConversationRead]);
+
+  useEffect(() => {
+    if (!selectedId) return undefined;
+
+    let active = true;
+    setPeerTyping(false);
+    setTypingReady(false);
+    typingActiveRef.current = false;
+
+    const channel = supabase.channel("conversation:" + selectedId, {
+      config: { private: true }
+    });
+    typingChannelRef.current = channel;
+
+    const syncTyping = () => {
+      const presenceEntries = Object.values(channel.presenceState()).flat();
+      setPeerTyping(
+        presenceEntries.some((presence) =>
+          presence.user_id !== profile.id && presence.typing === true
+        )
+      );
+    };
+
+    channel
+      .on("presence", { event: "sync" }, syncTyping)
+      .on("presence", { event: "join" }, syncTyping)
+      .on("presence", { event: "leave" }, syncTyping)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "conversation_reads",
+          filter: "conversation_id=eq." + selectedId
+        },
+        () => {
+          fetchConversationReads(selectedId)
+            .then((readMap) => {
+              if (active) setConversationReads(readMap);
+            })
+            .catch((error) => {
+              if (active) setPageError(error.message || "Could not refresh read receipts.");
+            });
+        }
+      )
+      .subscribe(async (status, error) => {
+        if (!active) return;
+        if (status === "SUBSCRIBED") {
+          setTypingReady(true);
+          try {
+            await channel.track({ user_id: profile.id, typing: false });
+          } catch (trackError) {
+            if (active) setPageError(trackError.message || "Typing indicators could not start.");
+          }
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          setTypingReady(false);
+          setPageError(error?.message || "The conversation's live status could not connect.");
+        }
+      });
+
+    return () => {
+      active = false;
+      setTypingReady(false);
+      setPeerTyping(false);
+      typingActiveRef.current = false;
+      if (typingStopTimerRef.current) {
+        clearTimeout(typingStopTimerRef.current);
+        typingStopTimerRef.current = null;
+      }
+      if (typingChannelRef.current === channel) typingChannelRef.current = null;
+      supabase.removeChannel(channel);
+    };
+  }, [selectedId, profile.id, fetchConversationReads]);
+
+  useEffect(() => {
+    const channel = typingChannelRef.current;
+    if (!channel || !selectedId || !typingReady) return undefined;
+
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+
+    if (!draft.trim()) {
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        channel.track({ user_id: profile.id, typing: false }).catch((error) => {
+          setPageError(error.message || "Typing status could not be updated.");
+        });
+      }
+      return undefined;
+    }
+
+    if (!typingActiveRef.current) {
+      typingActiveRef.current = true;
+      channel.track({ user_id: profile.id, typing: true }).catch((error) => {
+        setPageError(error.message || "Typing status could not be updated.");
+      });
+    }
+
+    const timer = setTimeout(() => {
+      typingActiveRef.current = false;
+      typingStopTimerRef.current = null;
+      channel.track({ user_id: profile.id, typing: false }).catch((error) => {
+        setPageError(error.message || "Typing status could not be updated.");
+      });
+    }, 1400);
+    typingStopTimerRef.current = timer;
+
+    return () => {
+      clearTimeout(timer);
+      if (typingStopTimerRef.current === timer) typingStopTimerRef.current = null;
+    };
+  }, [draft, selectedId, typingReady, profile.id]);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === "visible" &&
+        selectedId &&
+        messagesRef.current.length > 0
+      ) {
+        markConversationRead(selectedId).catch((error) => {
+          setPageError(error.message || "Could not update the read receipt.");
+        });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, [selectedId, markConversationRead]);
 
   useEffect(() => {
     endOfMessagesRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -433,6 +636,15 @@ function Messages({ profile, onSignOut }) {
   }, [conversations, lastMessages]);
 
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
+  const latestOwnMessage = [...messages].reverse().find((message) => message.sender_id === profile.id);
+  const peerReadAt = selectedConversation?.peer?.id
+    ? conversationReads[selectedConversation.peer.id]?.last_read_at
+    : null;
+  const latestOwnMessageIsRead = Boolean(
+    latestOwnMessage &&
+    peerReadAt &&
+    new Date(peerReadAt).getTime() >= new Date(latestOwnMessage.created_at).getTime()
+  );
 
   async function startConversation(rawUsername) {
     const cleanUsername = rawUsername.trim().replace(/^@/, "").toLowerCase();
@@ -622,8 +834,11 @@ function Messages({ profile, onSignOut }) {
                   <Typography variant="subtitle1">
                     {selectedConversation.peer?.display_name || "Unknown user"}
                   </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    @{selectedConversation.peer?.username || "unknown"}
+                  <Typography
+                    variant="caption"
+                    color={peerTyping ? "primary" : "text.secondary"}
+                  >
+                    {peerTyping ? "typing…" : "@" + (selectedConversation.peer?.username || "unknown")}
                   </Typography>
                 </Box>
               </Box>
@@ -673,6 +888,9 @@ function Messages({ profile, onSignOut }) {
                             sx={{ display: "block", textAlign: "right", opacity: 0.75, mt: 0.25 }}
                           >
                             {formatMessageTime(message.created_at)}
+                            {ownMessage && message.id === latestOwnMessage?.id
+                              ? " · " + (latestOwnMessageIsRead ? "Read" : "Sent")
+                              : ""}
                           </Typography>
                         </Paper>
                       </Box>
