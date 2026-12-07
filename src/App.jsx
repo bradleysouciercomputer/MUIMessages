@@ -305,6 +305,11 @@ function Messages({ profile, onSignOut }) {
   const [editBusy, setEditBusy] = useState(false);
   const [messageToDelete, setMessageToDelete] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [userBlocks, setUserBlocks] = useState([]);
+  const [loadingBlocks, setLoadingBlocks] = useState(true);
+  const [blockMenuAnchor, setBlockMenuAnchor] = useState(null);
+  const [blockDialogTarget, setBlockDialogTarget] = useState(null);
+  const [blockBusy, setBlockBusy] = useState(false);
   const endOfMessagesRef = useRef(null);
   const typingChannelRef = useRef(null);
   const typingStopTimerRef = useRef(null);
@@ -313,6 +318,18 @@ function Messages({ profile, onSignOut }) {
   const messagesRef = useRef(messages);
   selectedIdRef.current = selectedId;
   messagesRef.current = messages;
+
+  const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
+  const selectedPeerId = selectedConversation?.peer?.id || null;
+  const selectedPeerBlock = selectedPeerId
+    ? userBlocks.find((block) =>
+        (block.blocker_id === profile.id && block.blocked_id === selectedPeerId) ||
+        (block.blocker_id === selectedPeerId && block.blocked_id === profile.id)
+      ) || null
+    : null;
+  const blockedByMe = selectedPeerBlock?.blocker_id === profile.id;
+  const blockedByPeer = selectedPeerBlock?.blocker_id === selectedPeerId;
+  const conversationBlocked = Boolean(selectedPeerBlock);
 
   const fetchConversationReads = useCallback(async (conversationId) => {
     const { data, error } = await supabase
@@ -392,6 +409,28 @@ function Messages({ profile, onSignOut }) {
     }));
     setLastMessages(latestByConversation);
     setLoadingConversations(false);
+  }, [profile.id]);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingBlocks(true);
+    supabase
+      .from("user_blocks")
+      .select("blocker_id, blocked_id, created_at")
+      .or("blocker_id.eq." + profile.id + ",blocked_id.eq." + profile.id)
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) {
+          setPageError(error.message || "Could not load your blocked users.");
+        } else {
+          setUserBlocks(data || []);
+        }
+        setLoadingBlocks(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, [profile.id]);
 
   useEffect(() => {
@@ -521,6 +560,31 @@ function Messages({ profile, onSignOut }) {
           }
         }
       )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "user_blocks" },
+        (payload) => {
+          const changed = payload.eventType === "DELETE" ? payload.old : payload.new;
+          if (
+            !changed?.blocker_id ||
+            !changed?.blocked_id ||
+            (changed.blocker_id !== profile.id && changed.blocked_id !== profile.id)
+          ) return;
+
+          setUserBlocks((current) => {
+            if (payload.eventType === "DELETE") {
+              return current.filter((item) =>
+                item.blocker_id !== changed.blocker_id ||
+                item.blocked_id !== changed.blocked_id
+              );
+            }
+            return current.some((item) =>
+              item.blocker_id === changed.blocker_id &&
+              item.blocked_id === changed.blocked_id
+            ) ? current : [...current, changed];
+          });
+        }
+      )
       .subscribe();
 
     return () => {
@@ -535,6 +599,16 @@ function Messages({ profile, onSignOut }) {
     setPeerTyping(false);
     setTypingReady(false);
     typingActiveRef.current = false;
+
+    const peerId = conversations.find((item) => item.id === selectedId)?.peer?.id;
+    const blocked = peerId && userBlocks.some((block) =>
+      (block.blocker_id === profile.id && block.blocked_id === peerId) ||
+      (block.blocker_id === peerId && block.blocked_id === profile.id)
+    );
+    if (blocked) {
+      typingChannelRef.current = null;
+      return undefined;
+    }
 
     const channel = supabase.channel("conversation:" + selectedId, {
       config: { private: true }
@@ -599,7 +673,7 @@ function Messages({ profile, onSignOut }) {
       if (typingChannelRef.current === channel) typingChannelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [selectedId, profile.id, fetchConversationReads]);
+  }, [selectedId, profile.id, fetchConversationReads, conversations, userBlocks]);
 
   useEffect(() => {
     const channel = typingChannelRef.current;
@@ -671,7 +745,6 @@ function Messages({ profile, onSignOut }) {
     });
   }, [conversations, lastMessages]);
 
-  const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
   const latestOwnMessage = [...messages].reverse().find((message) => message.sender_id === profile.id);
   const peerReadAt = selectedConversation?.peer?.id
     ? conversationReads[selectedConversation.peer.id]?.last_read_at
@@ -711,6 +784,20 @@ function Messages({ profile, onSignOut }) {
 
     let conversation = existingResult.data;
     if (!conversation) {
+      const { data: blockRows, error: blockError } = await supabase
+        .from("user_blocks")
+        .select("blocker_id, blocked_id")
+        .or(
+          "and(blocker_id.eq." + profile.id + ",blocked_id.eq." + target.id + ")," +
+          "and(blocker_id.eq." + target.id + ",blocked_id.eq." + profile.id + ")"
+        )
+        .limit(1);
+
+      if (blockError) throw blockError;
+      if (blockRows?.length) {
+        throw new Error("You can't start a conversation with this person because one of you has blocked the other.");
+      }
+
       const createResult = await supabase
         .from("conversations")
         .insert({ user_a: userA, user_b: userB })
@@ -761,6 +848,56 @@ function Messages({ profile, onSignOut }) {
       setLastMessages((current) => ({ ...current, [selectedId]: data }));
     }
     setSending(false);
+  }
+
+  function requestBlockAction(action) {
+    if (!selectedConversation?.peer) return;
+    setBlockMenuAnchor(null);
+    setBlockDialogTarget({ action, peer: selectedConversation.peer });
+  }
+
+  async function confirmBlockAction() {
+    if (!blockDialogTarget || blockBusy) return;
+
+    setBlockBusy(true);
+    setPageError("");
+    const { action, peer } = blockDialogTarget;
+
+    if (action === "block") {
+      const { data, error } = await supabase
+        .from("user_blocks")
+        .insert({ blocker_id: profile.id, blocked_id: peer.id })
+        .select("blocker_id, blocked_id, created_at")
+        .single();
+
+      if (error && error.code !== "23505") {
+        setPageError(error.message || "This person couldn't be blocked.");
+      } else {
+        if (data) {
+          setUserBlocks((current) => current.some((item) =>
+            item.blocker_id === data.blocker_id && item.blocked_id === data.blocked_id
+          ) ? current : [...current, data]);
+        }
+        setBlockDialogTarget(null);
+      }
+    } else {
+      const { error } = await supabase
+        .from("user_blocks")
+        .delete()
+        .eq("blocker_id", profile.id)
+        .eq("blocked_id", peer.id);
+
+      if (error) {
+        setPageError(error.message || "This person couldn't be unblocked.");
+      } else {
+        setUserBlocks((current) => current.filter((item) =>
+          item.blocker_id !== profile.id || item.blocked_id !== peer.id
+        ));
+        setBlockDialogTarget(null);
+      }
+    }
+
+    setBlockBusy(false);
   }
 
   function openMessageMenu(event, message) {
@@ -941,19 +1078,34 @@ function Messages({ profile, onSignOut }) {
                   <ArrowBackIcon />
                 </IconButton>
                 <Avatar>{initials(selectedConversation.peer?.display_name)}</Avatar>
-                <Box>
+                <Box sx={{ minWidth: 0, flex: 1 }}>
                   <Typography variant="subtitle1">
                     {selectedConversation.peer?.display_name || "Unknown user"}
                   </Typography>
                   <Typography
                     variant="caption"
-                    color={peerTyping ? "primary" : "text.secondary"}
+                    color={conversationBlocked ? "text.secondary" : peerTyping ? "primary" : "text.secondary"}
                   >
-                    {peerTyping ? "typing…" : "@" + (selectedConversation.peer?.username || "unknown")}
+                    {conversationBlocked
+                      ? (blockedByMe ? "Blocked" : "You can't message this person")
+                      : peerTyping ? "typing…" : "@" + (selectedConversation.peer?.username || "unknown")}
                   </Typography>
                 </Box>
+                <IconButton
+                  aria-label="Conversation options"
+                  onClick={(event) => setBlockMenuAnchor(event.currentTarget)}
+                >
+                  <MoreVertIcon />
+                </IconButton>
               </Box>
               <Divider />
+              {conversationBlocked && (
+                <Alert severity="info" sx={{ borderRadius: 0 }}>
+                  {blockedByMe
+                    ? "You blocked this person. You can still view your existing messages, but neither of you can send new ones."
+                    : "This person has blocked you. You can still view your existing messages, but you can't send new ones."}
+                </Alert>
+              )}
               <Box className="message-list">
                 {loadingMessages ? (
                   <Box sx={{ display: "grid", placeItems: "center", flex: 1 }}>
@@ -1026,26 +1178,34 @@ function Messages({ profile, onSignOut }) {
               </Box>
 
               <Divider />
-              <Box component="form" onSubmit={sendMessage} sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}>
-                <TextField
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  placeholder="Write a message"
-                  multiline
-                  maxRows={4}
-                  fullWidth
-                  size="small"
-                  inputProps={{ maxLength: 4000 }}
-                />
-                <IconButton
-                  color="primary"
-                  type="submit"
-                  aria-label="Send message"
-                  disabled={!draft.trim() || sending}
-                >
-                  {sending ? <CircularProgress size={22} /> : <SendIcon />}
-                </IconButton>
-              </Box>
+              {conversationBlocked ? (
+                <Box sx={{ p: 2 }}>
+                  <Typography variant="body2" color="text.secondary" textAlign="center">
+                    Messaging is unavailable in this conversation.
+                  </Typography>
+                </Box>
+              ) : (
+                <Box component="form" onSubmit={sendMessage} sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}>
+                  <TextField
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    placeholder="Write a message"
+                    multiline
+                    maxRows={4}
+                    fullWidth
+                    size="small"
+                    inputProps={{ maxLength: 4000 }}
+                  />
+                  <IconButton
+                    color="primary"
+                    type="submit"
+                    aria-label="Send message"
+                    disabled={!draft.trim() || sending}
+                  >
+                    {sending ? <CircularProgress size={22} /> : <SendIcon />}
+                  </IconButton>
+                </Box>
+              )}
             </>
           ) : (
             <Stack spacing={1} alignItems="center" justifyContent="center" sx={{ flex: 1, p: 3 }}>
@@ -1067,6 +1227,59 @@ function Messages({ profile, onSignOut }) {
         onClose={() => setNewMessageOpen(false)}
         onStart={startConversation}
       />
+
+      <Menu
+        anchorEl={blockMenuAnchor}
+        open={Boolean(blockMenuAnchor)}
+        onClose={() => setBlockMenuAnchor(null)}
+      >
+        {blockedByMe ? (
+          <MenuItem onClick={() => requestBlockAction("unblock")}>
+            Unblock @{selectedConversation?.peer?.username || "user"}
+          </MenuItem>
+        ) : blockedByPeer ? (
+          <MenuItem disabled>This person has blocked you</MenuItem>
+        ) : (
+          <MenuItem onClick={() => requestBlockAction("block")}>
+            Block @{selectedConversation?.peer?.username || "user"}
+          </MenuItem>
+        )}
+      </Menu>
+
+      <Dialog
+        open={Boolean(blockDialogTarget)}
+        onClose={() => {
+          if (!blockBusy) setBlockDialogTarget(null);
+        }}
+        fullWidth
+        maxWidth="xs"
+      >
+        <DialogTitle>
+          {blockDialogTarget?.action === "block" ? "Block this person?" : "Unblock this person?"}
+        </DialogTitle>
+        <DialogContent>
+          <Typography color="text.secondary">
+            {blockDialogTarget?.action === "block"
+              ? "You and @" + (blockDialogTarget?.peer?.username || "this person") + " won't be able to send each other new messages. Your existing conversation will remain available."
+              : "You can message @" + (blockDialogTarget?.peer?.username || "this person") + " again unless they have also blocked you."}
+          </Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setBlockDialogTarget(null)} disabled={blockBusy}>
+            Cancel
+          </Button>
+          <Button
+            onClick={confirmBlockAction}
+            color={blockDialogTarget?.action === "block" ? "error" : "primary"}
+            variant="contained"
+            disabled={blockBusy}
+          >
+            {blockBusy
+              ? "Please wait…"
+              : blockDialogTarget?.action === "block" ? "Block" : "Unblock"}
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       <Menu
         anchorEl={messageMenuAnchor}
