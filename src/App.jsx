@@ -44,7 +44,7 @@ function initials(value) {
 }
 
 function useAvatarUrl(path) {
-  const [url, setUrl] = useState("");
+  const [avatar, setAvatar] = useState({ path: null, url: "" });
 
   useEffect(() => {
     let active = true;
@@ -52,7 +52,7 @@ function useAvatarUrl(path) {
 
     async function loadAvatar() {
       if (!path) {
-        setUrl("");
+        setAvatar({ path, url: "" });
         return;
       }
 
@@ -62,16 +62,16 @@ function useAvatarUrl(path) {
 
       if (!active) return;
       if (error || !data) {
-        setUrl("");
+        setAvatar({ path, url: "" });
         return;
       }
 
       objectUrl = URL.createObjectURL(data);
-      setUrl(objectUrl);
+      setAvatar({ path, url: objectUrl });
     }
 
     loadAvatar().catch(() => {
-      if (active) setUrl("");
+      if (active) setAvatar({ path, url: "" });
     });
 
     return () => {
@@ -80,7 +80,8 @@ function useAvatarUrl(path) {
     };
   }, [path]);
 
-  return url;
+  // Never render a previous person's cached image while a different path loads.
+  return avatar.path === path ? avatar.url : "";
 }
 
 function ProfileAvatar({ profile, sx }) {
