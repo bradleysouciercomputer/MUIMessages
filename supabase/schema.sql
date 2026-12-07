@@ -685,3 +685,364 @@ begin
   end if;
 end;
 $$;
+
+-- Permanent account deletion.
+-- auth.users is removed, but profiles retains the username-only identity so
+-- conversations and messages that reference profiles continue to exist.
+alter table public.profiles
+  drop constraint if exists profiles_id_fkey;
+
+alter table public.profiles
+  add column if not exists is_deleted boolean not null default false;
+
+alter table public.profiles
+  drop column if exists created_at;
+
+comment on column public.profiles.is_deleted is
+  'System flag: the related Auth account was deleted. Username and conversation history are retained.';
+
+revoke select on table public.profiles from public, anon, authenticated;
+grant select (id, username, is_deleted) on table public.profiles to authenticated;
+
+create or replace function public.preserve_conversations_after_auth_user_deletion()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  delete from public.user_blocks
+  where blocker_id = old.id or blocked_id = old.id;
+
+  delete from public.conversation_reads
+  where user_id = old.id;
+
+  delete from public.profile_details
+  where id = old.id;
+
+  update public.profiles
+  set is_deleted = true
+  where id = old.id;
+
+  return old;
+end;
+$$;
+
+revoke all on function public.preserve_conversations_after_auth_user_deletion()
+  from public, anon, authenticated;
+
+drop trigger if exists on_auth_user_deleted_preserve_conversations on auth.users;
+create trigger on_auth_user_deleted_preserve_conversations
+  before delete on auth.users
+  for each row
+  execute function public.preserve_conversations_after_auth_user_deletion();
+
+drop policy if exists "Conversation members can view their conversations" on public.conversations;
+create policy "Conversation members can view their conversations"
+  on public.conversations for select to authenticated
+  using (
+    ((select auth.uid()) = user_a or (select auth.uid()) = user_b)
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid())
+        and me.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can start conversations they belong to" on public.conversations;
+create policy "Users can start conversations they belong to"
+  on public.conversations for insert to authenticated
+  with check (
+    ((select auth.uid()) = user_a or (select auth.uid()) = user_b)
+    and exists (select 1 from public.profiles a where a.id = user_a and a.is_deleted = false)
+    and exists (select 1 from public.profiles b where b.id = user_b and b.is_deleted = false)
+    and not exists (
+      select 1 from public.user_blocks blocked
+      where (blocked.blocker_id = user_a and blocked.blocked_id = user_b)
+         or (blocked.blocker_id = user_b and blocked.blocked_id = user_a)
+    )
+  );
+
+drop policy if exists "Conversation members can view messages" on public.messages;
+create policy "Conversation members can view messages"
+  on public.messages for select to authenticated
+  using (
+    exists (
+      select 1
+      from public.conversations c
+      join public.profiles me on me.id = (select auth.uid())
+      where c.id = conversation_id
+        and (c.user_a = me.id or c.user_b = me.id)
+        and me.is_deleted = false
+    )
+  );
+
+drop policy if exists "Conversation members can send their own messages" on public.messages;
+create policy "Conversation members can send their own messages"
+  on public.messages for insert to authenticated
+  with check (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      join public.profiles sender on sender.id = (select auth.uid())
+      join public.profiles peer on peer.id =
+        case when c.user_a = sender.id then c.user_b else c.user_a end
+      where c.id = conversation_id
+        and (c.user_a = sender.id or c.user_b = sender.id)
+        and sender.is_deleted = false
+        and peer.is_deleted = false
+        and not exists (
+          select 1 from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  );
+
+drop policy if exists "Users can edit their own messages" on public.messages;
+create policy "Users can edit their own messages"
+  on public.messages for update to authenticated
+  using (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      join public.profiles sender on sender.id = (select auth.uid())
+      join public.profiles peer on peer.id =
+        case when c.user_a = sender.id then c.user_b else c.user_a end
+      where c.id = conversation_id
+        and (c.user_a = sender.id or c.user_b = sender.id)
+        and sender.is_deleted = false
+        and peer.is_deleted = false
+        and not exists (
+          select 1 from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  )
+  with check (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      join public.profiles sender on sender.id = (select auth.uid())
+      join public.profiles peer on peer.id =
+        case when c.user_a = sender.id then c.user_b else c.user_a end
+      where c.id = conversation_id
+        and (c.user_a = sender.id or c.user_b = sender.id)
+        and sender.is_deleted = false
+        and peer.is_deleted = false
+        and not exists (
+          select 1 from public.user_blocks b
+          where (b.blocker_id = c.user_a and b.blocked_id = c.user_b)
+             or (b.blocker_id = c.user_b and b.blocked_id = c.user_a)
+        )
+    )
+  );
+
+drop policy if exists "Users can delete their own messages" on public.messages;
+create policy "Users can delete their own messages"
+  on public.messages for delete to authenticated
+  using (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      join public.profiles sender on sender.id = (select auth.uid())
+      where c.id = conversation_id
+        and (c.user_a = sender.id or c.user_b = sender.id)
+        and sender.is_deleted = false
+    )
+  );
+
+drop policy if exists "Conversation members can view read receipts" on public.conversation_reads;
+create policy "Conversation members can view read receipts"
+  on public.conversation_reads for select to authenticated
+  using (
+    exists (
+      select 1
+      from public.conversations c
+      join public.profiles me on me.id = (select auth.uid())
+      where c.id = conversation_reads.conversation_id
+        and (c.user_a = me.id or c.user_b = me.id)
+        and me.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can create their own read receipts" on public.conversation_reads;
+create policy "Users can create their own read receipts"
+  on public.conversation_reads for insert to authenticated
+  with check (
+    user_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid()) and me.is_deleted = false
+    )
+    and exists (
+      select 1 from public.conversations c
+      where c.id = conversation_reads.conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+drop policy if exists "Users can update their own read receipts" on public.conversation_reads;
+create policy "Users can update their own read receipts"
+  on public.conversation_reads for update to authenticated
+  using (
+    user_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid()) and me.is_deleted = false
+    )
+    and exists (
+      select 1 from public.conversations c
+      where c.id = conversation_reads.conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  )
+  with check (
+    user_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid()) and me.is_deleted = false
+    )
+    and exists (
+      select 1 from public.conversations c
+      where c.id = conversation_reads.conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+drop policy if exists "Users can block other users" on public.user_blocks;
+create policy "Users can block other users"
+  on public.user_blocks for insert to authenticated
+  with check (
+    blocker_id = (select auth.uid())
+    and blocked_id <> (select auth.uid())
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid()) and me.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can unblock people they blocked" on public.user_blocks;
+create policy "Users can unblock people they blocked"
+  on public.user_blocks for delete to authenticated
+  using (
+    blocker_id = (select auth.uid())
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid()) and me.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can upload their own profile avatars" on storage.objects;
+create policy "Users can upload their own profile avatars"
+  on storage.objects for insert to authenticated
+  with check (
+    bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid()) and me.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can delete their own profile avatars" on storage.objects;
+create policy "Users can delete their own profile avatars"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+    and exists (
+      select 1 from public.profiles me
+      where me.id = (select auth.uid()) and me.is_deleted = false
+    )
+  );
+
+drop policy if exists "Users can view profile avatars unless blocked" on storage.objects;
+create policy "Users can view profile avatars unless blocked"
+  on storage.objects for select to authenticated
+  using (
+    bucket_id = 'avatars'
+    and exists (
+      select 1 from public.profiles owner_profile
+      where owner_profile.id::text = (storage.foldername(name))[1]
+        and owner_profile.is_deleted = false
+    )
+    and exists (
+      select 1 from public.profiles viewer
+      where viewer.id = (select auth.uid())
+        and viewer.is_deleted = false
+    )
+    and not exists (
+      select 1
+      from public.user_blocks b
+      where b.blocker_id::text = (storage.foldername(name))[1]
+        and b.blocked_id = (select auth.uid())
+    )
+  );
+
+drop policy if exists "Conversation members can receive typing presence" on realtime.messages;
+create policy "Conversation members can receive typing presence"
+  on realtime.messages for select to authenticated
+  using (
+    extension = 'presence'
+    and exists (
+      select 1
+      from public.conversations c
+      join public.profiles a on a.id = c.user_a
+      join public.profiles b on b.id = c.user_b
+      join public.profiles viewer on viewer.id = (select auth.uid())
+      where ('conversation:' || c.id::text) = (select realtime.topic())
+        and (viewer.id = c.user_a or viewer.id = c.user_b)
+        and a.is_deleted = false
+        and b.is_deleted = false
+        and viewer.is_deleted = false
+        and not exists (
+          select 1 from public.user_blocks blocks
+          where (blocks.blocker_id = c.user_a and blocks.blocked_id = c.user_b)
+             or (blocks.blocker_id = c.user_b and blocks.blocked_id = c.user_a)
+        )
+    )
+  );
+
+drop policy if exists "Conversation members can send typing presence" on realtime.messages;
+create policy "Conversation members can send typing presence"
+  on realtime.messages for insert to authenticated
+  with check (
+    extension = 'presence'
+    and exists (
+      select 1
+      from public.conversations c
+      join public.profiles a on a.id = c.user_a
+      join public.profiles b on b.id = c.user_b
+      join public.profiles viewer on viewer.id = (select auth.uid())
+      where ('conversation:' || c.id::text) = (select realtime.topic())
+        and (viewer.id = c.user_a or viewer.id = c.user_b)
+        and a.is_deleted = false
+        and b.is_deleted = false
+        and viewer.is_deleted = false
+        and not exists (
+          select 1 from public.user_blocks blocks
+          where (blocks.blocker_id = c.user_a and blocks.blocked_id = c.user_b)
+             or (blocks.blocker_id = c.user_b and blocks.blocked_id = c.user_a)
+        )
+    )
+  );
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'profiles'
+     ) then
+    alter publication supabase_realtime add table public.profiles;
+  end if;
+end;
+$$;
