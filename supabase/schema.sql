@@ -234,3 +234,61 @@ begin
   end if;
 end;
 $$;
+
+
+-- Message editing and deletion.
+alter table public.messages
+  add column if not exists edited_at timestamptz;
+
+-- Users may edit only the message body; ownership and conversation identity
+-- cannot be changed through the client. Deletion is restricted by its own RLS policy.
+grant update (body), delete on public.messages to authenticated;
+
+create policy "Users can edit their own messages"
+  on public.messages for update to authenticated
+  using (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1 from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  )
+  with check (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1 from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+create policy "Users can delete their own messages"
+  on public.messages for delete to authenticated
+  using (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1 from public.conversations c
+      where c.id = conversation_id
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+create or replace function public.set_message_edited_at()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.edited_at := pg_catalog.clock_timestamp();
+  return new;
+end;
+$$;
+
+revoke all on function public.set_message_edited_at() from public, anon, authenticated;
+
+drop trigger if exists set_message_edited_at on public.messages;
+create trigger set_message_edited_at
+  before update of body on public.messages
+  for each row
+  execute function public.set_message_edited_at();
