@@ -839,6 +839,8 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const typingStopTimerRef = useRef(null);
   const typingHeartbeatTimerRef = useRef(null);
   const peerTypingTimerRef = useRef(null);
+  const selectedOfflineTimerRef = useRef(null);
+  const selectedDisconnectTimerRef = useRef(null);
   const typingActiveRef = useRef(false);
   const typingReadyRef = useRef(false);
   const typingBroadcastStateRef = useRef(false);
@@ -1189,10 +1191,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             channelHealthy = true;
             clearTimer(disconnectTimers, peerId);
             try {
-              await channel.track({
+              const trackStatus = await channel.track({
                 user_id: profile.id,
                 online: true
               });
+              if (trackStatus === "error") throw new Error("Presence tracking was rejected.");
               sync();
             } catch {
               channelHealthy = false;
@@ -1460,11 +1463,29 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       const isPeerOnline = entries.some((entry) =>
         entry.user_id === selectedPeerId && entry.online === true
       );
-      setOnlineUsers((current) => (
-        current[selectedPeerId] === isPeerOnline
-          ? current
-          : { ...current, [selectedPeerId]: isPeerOnline }
-      ));
+
+      if (selectedDisconnectTimerRef.current) {
+        clearTimeout(selectedDisconnectTimerRef.current);
+        selectedDisconnectTimerRef.current = null;
+      }
+
+      if (isPeerOnline) {
+        if (selectedOfflineTimerRef.current) {
+          clearTimeout(selectedOfflineTimerRef.current);
+          selectedOfflineTimerRef.current = null;
+        }
+        setOnlineUsers((current) => (
+          current[selectedPeerId] === true ? current : { ...current, [selectedPeerId]: true }
+        ));
+      } else if (!selectedOfflineTimerRef.current) {
+        selectedOfflineTimerRef.current = setTimeout(() => {
+          selectedOfflineTimerRef.current = null;
+          if (!active) return;
+          setOnlineUsers((current) => (
+            current[selectedPeerId] === false ? current : { ...current, [selectedPeerId]: false }
+          ));
+        }, 1400);
+      }
     };
 
     const receiveTyping = ({ payload }) => {
@@ -1535,12 +1556,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           typingReadyRef.current = false;
           setTypingReady(false);
           setPeerTyping(false);
-          if (selectedPeerId) {
-            setOnlineUsers((current) => (
-              current[selectedPeerId] === false
-                ? current
-                : { ...current, [selectedPeerId]: false }
-            ));
+          if (selectedPeerId && !selectedDisconnectTimerRef.current) {
+            selectedDisconnectTimerRef.current = setTimeout(() => {
+              selectedDisconnectTimerRef.current = null;
+              if (!active) return;
+              setOnlineUsers((current) => (
+                current[selectedPeerId] === false
+                  ? current
+                  : { ...current, [selectedPeerId]: false }
+              ));
+            }, 12000);
           }
         }
       });
@@ -1570,6 +1595,14 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       if (peerTypingTimerRef.current) {
         clearTimeout(peerTypingTimerRef.current);
         peerTypingTimerRef.current = null;
+      }
+      if (selectedOfflineTimerRef.current) {
+        clearTimeout(selectedOfflineTimerRef.current);
+        selectedOfflineTimerRef.current = null;
+      }
+      if (selectedDisconnectTimerRef.current) {
+        clearTimeout(selectedDisconnectTimerRef.current);
+        selectedDisconnectTimerRef.current = null;
       }
       if (typingStopTimerRef.current) {
         clearTimeout(typingStopTimerRef.current);
