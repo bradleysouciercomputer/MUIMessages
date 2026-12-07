@@ -321,15 +321,13 @@ function Messages({ profile, onSignOut }) {
 
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
   const selectedPeerId = selectedConversation?.peer?.id || null;
-  const selectedPeerBlock = selectedPeerId
-    ? userBlocks.find((block) =>
-        (block.blocker_id === profile.id && block.blocked_id === selectedPeerId) ||
-        (block.blocker_id === selectedPeerId && block.blocked_id === profile.id)
-      ) || null
-    : null;
-  const blockedByMe = selectedPeerBlock?.blocker_id === profile.id;
-  const blockedByPeer = selectedPeerBlock?.blocker_id === selectedPeerId;
-  const conversationBlocked = Boolean(selectedPeerBlock);
+  const blockedByMe = Boolean(selectedPeerId && userBlocks.some((block) =>
+    block.blocker_id === profile.id && block.blocked_id === selectedPeerId
+  ));
+  const blockedByPeer = Boolean(selectedPeerId && userBlocks.some((block) =>
+    block.blocker_id === selectedPeerId && block.blocked_id === profile.id
+  ));
+  const conversationBlocked = blockedByMe || blockedByPeer;
 
   const fetchConversationReads = useCallback(async (conversationId) => {
     const { data, error } = await supabase
@@ -593,7 +591,7 @@ function Messages({ profile, onSignOut }) {
   }, [profile.id, selectedId, refreshConversations, markConversationRead]);
 
   useEffect(() => {
-    if (!selectedId) return undefined;
+    if (!selectedId || loadingBlocks) return undefined;
 
     let active = true;
     setPeerTyping(false);
@@ -673,7 +671,7 @@ function Messages({ profile, onSignOut }) {
       if (typingChannelRef.current === channel) typingChannelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [selectedId, profile.id, fetchConversationReads, conversations, userBlocks]);
+  }, [selectedId, profile.id, fetchConversationReads, conversations, userBlocks, loadingBlocks]);
 
   useEffect(() => {
     const channel = typingChannelRef.current;
@@ -824,7 +822,7 @@ function Messages({ profile, onSignOut }) {
   async function sendMessage(event) {
     event.preventDefault();
     const body = draft.trim();
-    if (!body || !selectedId || sending) return;
+    if (!body || !selectedId || sending || loadingBlocks || conversationBlocked) return;
 
     setSending(true);
     setPageError("");
@@ -1093,6 +1091,7 @@ function Messages({ profile, onSignOut }) {
                 </Box>
                 <IconButton
                   aria-label="Conversation options"
+                  disabled={loadingBlocks}
                   onClick={(event) => setBlockMenuAnchor(event.currentTarget)}
                 >
                   <MoreVertIcon />
@@ -1200,7 +1199,7 @@ function Messages({ profile, onSignOut }) {
                     color="primary"
                     type="submit"
                     aria-label="Send message"
-                    disabled={!draft.trim() || sending}
+                    disabled={!draft.trim() || sending || loadingBlocks}
                   >
                     {sending ? <CircularProgress size={22} /> : <SendIcon />}
                   </IconButton>
