@@ -43,7 +43,7 @@ User records are created by an Auth trigger. The `profiles` table exposes only u
 
 ## Account deletion
 
-Users can permanently delete their accounts from their own profile dialog. The server verifies the signed-in user and requires the exact username as confirmation, removes all avatar files from that user's private Storage folder, then hard-deletes the Supabase Auth user. A database trigger removes profile details, blocks, and read receipts while preserving the username-only profile identity and every existing conversation/message. The username remains reserved. Deleted accounts cannot sign in, create conversations, send messages, edit messages, update read receipts, or publish online status and typing indicators; other participants can still read the preserved conversation history.
+Users can permanently delete their accounts from Settings. The server verifies the signed-in user and requires the exact username as confirmation, removes all avatar files from that user's private Storage folder, then hard-deletes the Supabase Auth user. A database trigger removes profile details, blocks, and read receipts while preserving the username-only profile identity and every existing conversation/message. The username remains reserved. Deleted accounts cannot sign in, create conversations, send messages, edit messages, update read receipts, or publish online status and typing indicators; other participants can still read the preserved conversation history.
 
 ## GitHub Pages
 
@@ -54,3 +54,8 @@ Repository: https://github.com/bradleysouciercomputer/MUIMessages
 Expected site URL: https://bradleysouciercomputer.github.io/MUIMessages/
 
 If the first deployment does not start, check Settings > Pages and set the build and deployment source to GitHub Actions.
+
+
+## Message photos
+
+Messages support one still photo per message, with optional text. The composer accepts JPG, PNG, and WebP source images; the browser validates the file signature, rejects animated PNG/WebP, decodes the image, and re-encodes it as JPEG before upload. Only JPEG files up to 10 MB are stored. Uploads pass through the authenticated `upload-message-photo` Edge Function; authenticated clients cannot upload directly to the private Storage bucket. The bucket also restricts MIME type and size. Photo reads require an existing message attachment and conversation membership. Deleting a message also attempts to remove its photo from Storage.
