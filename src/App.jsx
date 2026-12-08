@@ -5,6 +5,7 @@ import {
   Badge,
   Box,
   Button,
+  ButtonBase,
   CircularProgress,
   CssBaseline,
   Dialog,
@@ -29,18 +30,193 @@ import {
   Typography
 } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
+import AddPhotoAlternateOutlinedIcon from "@mui/icons-material/AddPhotoAlternateOutlined";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import ForumOutlinedIcon from "@mui/icons-material/ForumOutlined";
 import LogoutIcon from "@mui/icons-material/Logout";
 import MoreVertIcon from "@mui/icons-material/MoreVert";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import DeleteIcon from "@mui/icons-material/Delete";
+import CloseIcon from "@mui/icons-material/Close";
 import SendIcon from "@mui/icons-material/Send";
 import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
 import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import { createTheme, ThemeProvider } from "@mui/material/styles";
 import { supabase } from "./supabase";
+
+
+const MESSAGE_PHOTO_BUCKET = "message-photos";
+const MESSAGE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+const MESSAGE_PHOTO_SOURCE_MAX_BYTES = 16 * 1024 * 1024;
+
+function asciiAt(bytes, offset, length) {
+  return String.fromCharCode(...bytes.subarray(offset, offset + length));
+}
+
+function detectPhotoMime(bytes) {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    asciiAt(bytes, 1, 3) === "PNG" &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) return "image/png";
+  if (bytes.length >= 12 && asciiAt(bytes, 0, 4) === "RIFF" && asciiAt(bytes, 8, 4) === "WEBP") {
+    return "image/webp";
+  }
+  return null;
+}
+
+function hasPngAnimationChunk(bytes) {
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const length = (
+      (bytes[offset] << 24) |
+      (bytes[offset + 1] << 16) |
+      (bytes[offset + 2] << 8) |
+      bytes[offset + 3]
+    ) >>> 0;
+    const chunkType = asciiAt(bytes, offset + 4, 4);
+    if (chunkType === "acTL") return true;
+    if (length > bytes.length - offset - 12) return false;
+    offset += 12 + length;
+    if (chunkType === "IEND") break;
+  }
+  return false;
+}
+
+function hasWebpAnimation(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const chunkType = asciiAt(bytes, offset, 4);
+    const chunkLength = view.getUint32(offset + 4, true);
+    if (chunkType === "ANIM" || chunkType === "ANMF") return true;
+    if (chunkType === "VP8X" && offset + 8 < bytes.length && (bytes[offset + 8] & 0x02) !== 0) {
+      return true;
+    }
+    if (chunkLength > bytes.length - offset - 8) return false;
+    offset += 8 + chunkLength + (chunkLength % 2);
+  }
+  return false;
+}
+
+async function prepareMessagePhoto(file) {
+  if (!(file instanceof File)) throw new Error("Choose a photo to send.");
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+    throw new Error("Only JPG, PNG, and WebP photos are allowed. Other media and files are not accepted.");
+  }
+  if (file.size <= 0 || file.size > MESSAGE_PHOTO_SOURCE_MAX_BYTES) {
+    throw new Error("Choose a photo smaller than 16 MB.");
+  }
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const detectedMime = detectPhotoMime(bytes);
+  if (!detectedMime || detectedMime !== file.type) {
+    throw new Error("This file does not match a supported photo format.");
+  }
+  if (detectedMime === "image/png" && hasPngAnimationChunk(bytes)) {
+    throw new Error("Animated images are not accepted. Choose a still photo.");
+  }
+  if (detectedMime === "image/webp" && hasWebpAnimation(bytes)) {
+    throw new Error("Animated images are not accepted. Choose a still photo.");
+  }
+  if (typeof createImageBitmap !== "function") {
+    throw new Error("This browser cannot securely process photos. Try a newer browser.");
+  }
+
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+    if (
+      !bitmap.width || !bitmap.height ||
+      bitmap.width > 12000 || bitmap.height > 12000 ||
+      bitmap.width * bitmap.height > 40000000
+    ) {
+      throw new Error("This photo is too large to process. Use an image under 40 megapixels.");
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("This photo couldn't be processed.");
+
+    // Re-encoding strips metadata and any non-image payload from the source file.
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0);
+
+    const jpegBlob = await new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("This photo couldn't be converted for sending."));
+      }, "image/jpeg", 0.88);
+    });
+    if (jpegBlob.size <= 0 || jpegBlob.size > MESSAGE_PHOTO_MAX_BYTES) {
+      throw new Error("The processed photo must be 10 MB or smaller.");
+    }
+    return new File([jpegBlob], "photo.jpg", { type: "image/jpeg", lastModified: Date.now() });
+  } finally {
+    if (bitmap) bitmap.close();
+  }
+}
+
+function MessagePhoto({ path, onOpen }) {
+  const [signedUrl, setSignedUrl] = useState("");
+  const [loadError, setLoadError] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    setSignedUrl("");
+    setLoadError(false);
+    supabase.storage.from(MESSAGE_PHOTO_BUCKET).createSignedUrl(path, 3600)
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error || !data?.signedUrl) setLoadError(true);
+        else setSignedUrl(data.signedUrl);
+      })
+      .catch(() => {
+        if (active) setLoadError(true);
+      });
+    return () => { active = false; };
+  }, [path, retry]);
+
+  if (loadError) {
+    return <Typography variant="caption" color="text.secondary">This photo couldn't be loaded.</Typography>;
+  }
+  if (!signedUrl) return <CircularProgress size={20} aria-label="Loading photo" />;
+
+  return (
+    <ButtonBase
+      onClick={() => onOpen(signedUrl)}
+      aria-label="Open shared photo"
+      sx={{ display: "block", overflow: "hidden", borderRadius: 1, maxWidth: "100%" }}
+    >
+      <Box
+        component="img"
+        src={signedUrl}
+        alt="Shared photo"
+        onError={() => {
+          if (retry < 1) setRetry((current) => current + 1);
+          else setLoadError(true);
+        }}
+        sx={{
+          display: "block",
+          width: "100%",
+          maxWidth: 360,
+          maxHeight: 320,
+          objectFit: "contain",
+          borderRadius: 1
+        }}
+      />
+    </ButtonBase>
+  );
+}
 
 function initials(value) {
   return (value || "?")
@@ -188,6 +364,14 @@ function visibleProfileFor(profile, blocks, viewerId) {
   return ownerBlockedViewer
     ? { id: profile.id, username: profile.username, detailsHidden: true }
     : profile;
+}
+
+function messagePreview(message) {
+  if (!message) return "";
+  const parts = [];
+  if (message.image_path) parts.push("Photo");
+  if (message.body) parts.push(message.body);
+  return parts.join(" · ");
 }
 
 function formatMessageTime(value) {
@@ -797,6 +981,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [selectedId, setSelectedId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState("");
+  const [selectedPhoto, setSelectedPhoto] = useState(null);
+  const [photoPreparing, setPhotoPreparing] = useState(false);
+  const [photoError, setPhotoError] = useState("");
+  const [photoToView, setPhotoToView] = useState("");
+  const photoInputRef = useRef(null);
   const [loadingConversations, setLoadingConversations] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [sending, setSending] = useState(false);
@@ -853,6 +1042,12 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   draftRef.current = draft;
   typingReadyRef.current = typingReady;
 
+  useEffect(() => {
+    const previewUrl = selectedPhoto?.previewUrl;
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [selectedPhoto?.previewUrl]);
 
   useEffect(() => {
     let active = true;
@@ -1087,7 +1282,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       supabase.from("profile_details").select("id, display_name, bio, avatar_path").in("id", otherIds),
       supabase
         .from("messages")
-        .select("id, conversation_id, sender_id, body, created_at, edited_at")
+        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
         .in("conversation_id", conversationIds)
         .order("created_at", { ascending: false })
         .limit(500)
@@ -1311,6 +1506,8 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     if (!selectedId) {
       setMessages([]);
       setConversationReads({});
+      setSelectedPhoto(null);
+      setPhotoError("");
       setPeerTyping(false);
       setLoadingMessages(false);
       return () => {
@@ -1321,12 +1518,14 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setMessages([]);
     setConversationReads({});
     setDraft("");
+    setSelectedPhoto(null);
+    setPhotoError("");
     setLoadingMessages(true);
 
     Promise.all([
       supabase
         .from("messages")
-        .select("id, conversation_id, sender_id, body, created_at, edited_at")
+        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
         .eq("conversation_id", selectedId)
         .order("created_at", { ascending: false })
         .limit(500),
@@ -1817,34 +2016,92 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setNewMessageOpen(false);
   }
 
+
+  async function handlePhotoSelection(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setPhotoError("");
+    setPhotoPreparing(true);
+    try {
+      const preparedPhoto = await prepareMessagePhoto(file);
+      const previewUrl = URL.createObjectURL(preparedPhoto);
+      setSelectedPhoto({ file: preparedPhoto, previewUrl });
+    } catch (error) {
+      setPhotoError(error.message || "Only supported still photos can be sent.");
+    } finally {
+      setPhotoPreparing(false);
+    }
+  }
+
   async function sendMessage(event) {
     event.preventDefault();
     const body = draft.trim();
-    if (!body || !selectedId || sending || loadingBlocks || conversationUnavailable) return;
+    const photo = selectedPhoto?.file || null;
+    if ((!body && !photo) || !selectedId || sending || photoPreparing || loadingBlocks || conversationUnavailable) return;
 
     stopLocalTyping();
     setSending(true);
     setPageError("");
-    const { data, error } = await supabase
-      .from("messages")
-      .insert({
-        conversation_id: selectedId,
-        sender_id: profile.id,
-        body
-      })
-      .select("id, conversation_id, sender_id, body, created_at, edited_at")
-      .single();
+    let uploadedPhotoPath = null;
 
-    if (error) {
-      setPageError(error.message || "Your message couldn't be sent.");
-    } else {
+    try {
+      if (photo) {
+        const formData = new FormData();
+        formData.set("conversation_id", selectedId);
+        formData.set("photo", photo, "photo.jpg");
+
+        const { data: uploadResult, error: uploadError } = await supabase.functions.invoke(
+          "upload-message-photo",
+          { body: formData }
+        );
+        if (uploadError) throw uploadError;
+        if (!uploadResult?.path || uploadResult.contentType !== "image/jpeg") {
+          throw new Error("The photo upload didn't return a valid image.");
+        }
+        uploadedPhotoPath = uploadResult.path;
+      }
+
+      const { data, error } = await supabase
+        .from("messages")
+        .insert({
+          conversation_id: selectedId,
+          sender_id: profile.id,
+          body,
+          image_path: uploadedPhotoPath,
+          image_content_type: uploadedPhotoPath ? "image/jpeg" : null
+        })
+        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
+        .single();
+
+      if (error) throw error;
+
       setDraft("");
+      setSelectedPhoto(null);
+      setPhotoError("");
       setMessages((current) =>
         current.some((item) => item.id === data.id) ? current : [...current, data]
       );
       setLastMessages((current) => ({ ...current, [selectedId]: data }));
+    } catch (error) {
+      if (uploadedPhotoPath) {
+        const { error: cleanupError } = await supabase
+          .storage.from(MESSAGE_PHOTO_BUCKET).remove([uploadedPhotoPath]);
+        if (cleanupError) {
+          setPageError(
+            (error.message || "Your message couldn't be sent.") +
+            " The uploaded photo could not be cleaned up."
+          );
+        } else {
+          setPageError(error.message || "Your message couldn't be sent.");
+        }
+      } else {
+        setPageError(error.message || "Your message couldn't be sent.");
+      }
+    } finally {
+      setSending(false);
     }
-    setSending(false);
   }
 
   function requestBlockAction(action) {
@@ -1931,7 +2188,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       .update({ body })
       .eq("id", editingMessage.id)
       .eq("sender_id", profile.id)
-      .select("id, conversation_id, sender_id, body, created_at, edited_at")
+      .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
       .single();
 
     if (error) {
@@ -1971,6 +2228,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       setMessages((current) => current.filter((item) => item.id !== messageToDelete.id));
       setMessageToDelete(null);
       setMessageActionTarget(null);
+      if (messageToDelete.image_path) {
+        const { error: photoDeleteError } = await supabase
+          .storage.from(MESSAGE_PHOTO_BUCKET).remove([messageToDelete.image_path]);
+        if (photoDeleteError) {
+          setPageError("The message was deleted, but its photo couldn't be removed from storage.");
+        }
+      }
       refreshConversations().catch((refreshError) => {
         setPageError(refreshError.message || "The message was deleted, but the conversation list couldn't refresh.");
       });
@@ -2140,9 +2404,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                         primary={peer?.display_name || (peer?.username ? "@" + peer.username : "Unknown user")}
                         secondary={
                           peer?.is_deleted
-                            ? "Account deleted" + (lastMessage ? " · " + (lastMessage.sender_id === profile.id ? "You: " : "") + lastMessage.body : "")
+                            ? "Account deleted" + (lastMessage ? " · " + (lastMessage.sender_id === profile.id ? "You: " : "") + messagePreview(lastMessage) : "")
                             : lastMessage
-                              ? (lastMessage.sender_id === profile.id ? "You: " : "") + lastMessage.body
+                              ? (lastMessage.sender_id === profile.id ? "You: " : "") + messagePreview(lastMessage)
                               : peer ? "@" + peer.username : "Conversation"
                         }
                         primaryTypographyProps={{ noWrap: true }}
@@ -2286,9 +2550,17 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                               overflowWrap: "anywhere"
                             }}
                           >
-                            <Typography variant="body1" sx={{ whiteSpace: "pre-wrap" }}>
-                              {message.body}
-                            </Typography>
+                            {message.image_path && (
+                              <MessagePhoto path={message.image_path} onOpen={setPhotoToView} />
+                            )}
+                            {message.body && (
+                              <Typography
+                                variant="body1"
+                                sx={{ whiteSpace: "pre-wrap", mt: message.image_path ? 1 : 0 }}
+                              >
+                                {message.body}
+                              </Typography>
+                            )}
                             <Typography
                               variant="caption"
                               sx={{ display: "block", textAlign: "right", opacity: 0.75, mt: 0.25 }}
@@ -2401,29 +2673,84 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   </Typography>
                 </Box>
               ) : (
-                <Box className="message-composer" component="form" onSubmit={sendMessage} sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}>
-                  <TextField
-                    value={draft}
-                    onChange={(event) => handleDraftChange(event.target.value)}
-                    placeholder="Write a message"
-                    multiline
-                    maxRows={4}
-                    fullWidth
-                    size="small"
-                    inputProps={{ maxLength: 4000 }}
-                  />
-                  <Tooltip title="Send message">
-                    <span>
-                      <IconButton
-                        color="primary"
-                        type="submit"
-                        aria-label="Send message"
-                        disabled={!draft.trim() || sending || loadingBlocks}
-                      >
-                        {sending ? <CircularProgress size={22} /> : <SendIcon />}
-                      </IconButton>
-                    </span>
-                  </Tooltip>
+                <Box className="message-composer-shell">
+                  {selectedPhoto && (
+                    <Stack direction="row" spacing={1.25} alignItems="center" sx={{ px: 1.5, pt: 1.25, minWidth: 0 }}>
+                      <Box
+                        component="img"
+                        src={selectedPhoto.previewUrl}
+                        alt="Photo ready to send"
+                        sx={{ width: 64, height: 64, objectFit: "cover", borderRadius: 1, flexShrink: 0 }}
+                      />
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography variant="body2">Photo ready to send</Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          Converted to a still JPEG photo
+                        </Typography>
+                      </Box>
+                      <Tooltip title="Remove photo">
+                        <IconButton
+                          aria-label="Remove selected photo"
+                          onClick={() => {
+                            setSelectedPhoto(null);
+                            setPhotoError("");
+                          }}
+                          disabled={sending}
+                        >
+                          <CloseIcon />
+                        </IconButton>
+                      </Tooltip>
+                    </Stack>
+                  )}
+                  {photoError && <Alert severity="error" sx={{ mx: 1.5, mt: 1 }}>{photoError}</Alert>}
+                  <Box
+                    className="message-composer"
+                    component="form"
+                    onSubmit={sendMessage}
+                    sx={{ display: "flex", gap: 1, p: 1.5, alignItems: "flex-end" }}
+                  >
+                    <input
+                      ref={photoInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                      hidden
+                      onChange={handlePhotoSelection}
+                    />
+                    <Tooltip title="Attach a photo">
+                      <span>
+                        <IconButton
+                          type="button"
+                          aria-label="Attach a photo"
+                          onClick={() => photoInputRef.current?.click()}
+                          disabled={sending || photoPreparing || loadingBlocks}
+                        >
+                          {photoPreparing ? <CircularProgress size={22} /> : <AddPhotoAlternateOutlinedIcon />}
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                    <TextField
+                      value={draft}
+                      onChange={(event) => handleDraftChange(event.target.value)}
+                      placeholder="Write a message"
+                      multiline
+                      maxRows={4}
+                      fullWidth
+                      size="small"
+                      inputProps={{ maxLength: 4000 }}
+                    />
+                    <Tooltip title="Send message">
+                      <span>
+                        <IconButton
+                          color="primary"
+                          type="submit"
+                          aria-label="Send message"
+                          disabled={(!draft.trim() && !selectedPhoto) || sending || photoPreparing || loadingBlocks}
+                        >
+                          {sending ? <CircularProgress size={22} /> : <SendIcon />}
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                  </Box>
                 </Box>
               )}
             </>
@@ -2466,6 +2793,21 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         onClose={() => setDeleteAccountOpen(false)}
         onConfirm={confirmAccountDeletion}
       />
+
+      <Dialog open={Boolean(photoToView)} onClose={() => setPhotoToView("")} maxWidth="lg" fullWidth>
+        <DialogContent
+          sx={{ p: 1, display: "grid", placeItems: "center", bgcolor: "background.default" }}
+        >
+          {photoToView && (
+            <Box
+              component="img"
+              src={photoToView}
+              alt="Shared photo"
+              sx={{ display: "block", maxWidth: "100%", maxHeight: "82vh", objectFit: "contain" }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
 
       <NewMessageDialog
         open={newMessageOpen}
