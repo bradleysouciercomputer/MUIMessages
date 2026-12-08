@@ -1280,7 +1280,8 @@ alter table public.messages
       and split_part(image_path, '/', 2) = sender_id::text
       and split_part(image_path, '/', 3) <> ''
       and array_length(string_to_array(image_path, '/'), 1) = 3
-      and split_part(image_path, '/', 3) ~ '^[0-9a-f-]{36}\\.jpg$'
+      and length(split_part(image_path, '/', 3)) = 40
+      and right(split_part(image_path, '/', 3), 4) = '.jpg'
     )
   );
 
