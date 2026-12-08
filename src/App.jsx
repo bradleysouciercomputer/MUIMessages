@@ -1001,21 +1001,30 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     let active = true;
 
     const retryPhotoCleanup = async () => {
-      const { data, error } = await supabase.functions.invoke("delete-message", {
-        body: { action: "retry-cleanup" }
-      });
-      if (!active) return;
-      if (error) {
-        console.warn("Could not retry message photo cleanup:", error.message);
-        return;
-      }
+      try {
+        const { data, error } = await supabase.functions.invoke("delete-message", {
+          body: { action: "retry-cleanup" }
+        });
+        if (!active) return;
+        if (error) {
+          console.warn("Could not retry message photo cleanup:", error.message);
+          return;
+        }
 
-      const pending = Number(data?.pending || 0);
-      setPageWarning(
-        pending > 0
-          ? `Photo cleanup is still pending for ${pending} file(s). It will keep retrying while you're signed in.`
-          : ""
-      );
+        const pending = Number(data?.pending || 0);
+        setPageWarning(
+          pending > 0
+            ? `Photo cleanup is still pending for ${pending} file(s). It will keep retrying while you're signed in.`
+            : ""
+        );
+      } catch (retryError) {
+        if (active) {
+          console.warn(
+            "Could not retry message photo cleanup:",
+            retryError?.message || retryError
+          );
+        }
+      }
     };
 
     void retryPhotoCleanup();
