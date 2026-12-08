@@ -991,10 +991,41 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [sending, setSending] = useState(false);
   const [newMessageOpen, setNewMessageOpen] = useState(false);
   const [pageError, setPageError] = useState("");
+  const [pageWarning, setPageWarning] = useState("");
   const [peerTyping, setPeerTyping] = useState(false);
   const [localTypingActive, setLocalTypingActive] = useState(false);
   const [typingReady, setTypingReady] = useState(false);
   const [onlineUsers, setOnlineUsers] = useState({});
+
+  useEffect(() => {
+    let active = true;
+
+    const retryPhotoCleanup = async () => {
+      const { data, error } = await supabase.functions.invoke("delete-message", {
+        body: { action: "retry-cleanup" }
+      });
+      if (!active) return;
+      if (error) {
+        console.warn("Could not retry message photo cleanup:", error.message);
+        return;
+      }
+
+      const pending = Number(data?.pending || 0);
+      setPageWarning(
+        pending > 0
+          ? `Photo cleanup is still pending for ${pending} file(s). It will keep retrying while you're signed in.`
+          : ""
+      );
+    };
+
+    void retryPhotoCleanup();
+    const retryTimer = window.setInterval(retryPhotoCleanup, 60_000);
+
+    return () => {
+      active = false;
+      window.clearInterval(retryTimer);
+    };
+  }, [profile?.id]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showOwnTypingIndicator, setShowOwnTypingIndicator] = useState(() => {
     try {
@@ -2230,32 +2261,48 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     setDeleteBusy(true);
     setPageError("");
-    const { data, error } = await supabase
-      .from("messages")
-      .delete()
-      .eq("id", messageToDelete.id)
-      .eq("sender_id", profile.id)
-      .select("id")
-      .single();
+    setPageWarning("");
+    try {
+      const { data, error } = await supabase.functions.invoke("delete-message", {
+        body: { message_id: messageToDelete.id }
+      });
 
-    if (error || !data) {
-      setPageError(error?.message || "Your message couldn't be deleted.");
-    } else {
+      if (error) {
+        let message = error.message || "Your message couldn't be deleted.";
+        const response = error.context;
+        if (response && typeof response.clone === "function") {
+          try {
+            const body = await response.clone().json();
+            if (typeof body?.error === "string") message = body.error;
+          } catch {
+            // Keep the function client's message when the response isn't JSON.
+          }
+        }
+        setPageError(message);
+        return;
+      }
+
+      if (!data?.deleted) {
+        setPageError("Your message couldn't be deleted. Please try again.");
+        return;
+      }
+
       setMessages((current) => current.filter((item) => item.id !== messageToDelete.id));
       setMessageToDelete(null);
       setMessageActionTarget(null);
-      if (messageToDelete.image_path) {
-        const { error: photoDeleteError } = await supabase
-          .storage.from(MESSAGE_PHOTO_BUCKET).remove([messageToDelete.image_path]);
-        if (photoDeleteError) {
-          setPageError("The message was deleted, but its photo couldn't be removed from storage.");
-        }
-      }
+      setPageWarning(
+        data.photoCleanupPending
+          ? "The message was deleted. Its photo is queued for cleanup and will be retried automatically."
+          : ""
+      );
       refreshConversations().catch((refreshError) => {
         setPageError(refreshError.message || "The message was deleted, but the conversation list couldn't refresh.");
       });
+    } catch (deleteError) {
+      setPageError(deleteError.message || "Your message couldn't be deleted.");
+    } finally {
+      setDeleteBusy(false);
     }
-    setDeleteBusy(false);
   }
 
   async function updateHideOnlineStatus(nextValue) {
@@ -2365,6 +2412,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       {pageError && (
         <Box className="page-alert">
           <Alert severity="error" onClose={() => setPageError("")}>{pageError}</Alert>
+        </Box>
+      )}
+      {pageWarning && (
+        <Box className="page-alert">
+          <Alert severity="warning" onClose={() => setPageWarning("")}>{pageWarning}</Alert>
         </Box>
       )}
 
