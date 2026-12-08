@@ -1248,3 +1248,83 @@ begin
   end if;
 end;
 $$;
+
+
+-- Message photos are kept in a private bucket. Browser clients cannot upload
+-- directly; upload-message-photo validates and re-encodes still photos first.
+alter table public.messages
+  add column if not exists image_path text,
+  add column if not exists image_content_type text;
+
+alter table public.messages
+  drop constraint if exists messages_body_length;
+
+alter table public.messages
+  add constraint messages_body_length
+  check (
+    char_length(btrim(body)) between 1 and 4000
+    or (char_length(btrim(body)) = 0 and image_path is not null)
+  );
+
+alter table public.messages
+  drop constraint if exists messages_photo_metadata_check;
+
+alter table public.messages
+  add constraint messages_photo_metadata_check
+  check (
+    (image_path is null and image_content_type is null)
+    or (
+      image_path is not null
+      and image_content_type = 'image/jpeg'
+      and split_part(image_path, '/', 1) = conversation_id::text
+      and split_part(image_path, '/', 2) = sender_id::text
+      and split_part(image_path, '/', 3) <> ''
+      and array_length(string_to_array(image_path, '/'), 1) = 3
+      and split_part(image_path, '/', 3) ~ '^[0-9a-f-]{36}\\.jpg$'
+    )
+  );
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('message-photos', 'message-photos', false, 10485760, array['image/jpeg']::text[])
+on conflict (id) do update
+set name = excluded.name,
+    public = false,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Conversation participants can view message photos" on storage.objects;
+create policy "Conversation participants can view message photos"
+  on storage.objects for select to authenticated
+  using (
+    bucket_id = 'message-photos'
+    and exists (
+      select 1 from public.profiles viewer
+      where viewer.id = (select auth.uid()) and viewer.is_deleted = false
+    )
+    and exists (
+      select 1
+      from public.messages m
+      join public.conversations c on c.id = m.conversation_id
+      where m.image_path = objects.name
+        and c.id::text = (storage.foldername(objects.name))[1]
+        and m.sender_id::text = (storage.foldername(objects.name))[2]
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
+
+drop policy if exists "Users can delete their own message photos" on storage.objects;
+create policy "Users can delete their own message photos"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'message-photos'
+    and (storage.foldername(objects.name))[2] = (select auth.uid())::text
+    and exists (
+      select 1 from public.profiles viewer
+      where viewer.id = (select auth.uid()) and viewer.is_deleted = false
+    )
+    and exists (
+      select 1 from public.conversations c
+      where c.id::text = (storage.foldername(objects.name))[1]
+        and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
+    )
+  );
