@@ -110,7 +110,7 @@ async function prepareMessagePhoto(file) {
     throw new Error("Only JPG, PNG, and WebP photos are allowed. Other media and files are not accepted.");
   }
   if (file.size <= 0 || file.size > MESSAGE_PHOTO_SOURCE_MAX_BYTES) {
-    throw new Error("Choose a photo smaller than 16 MB.");
+    throw new Error("Choose a photo that is 16 MB or smaller.");
   }
 
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -2019,13 +2019,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
   async function handlePhotoSelection(event) {
     const file = event.target.files?.[0];
+    const targetConversationId = selectedId;
     event.target.value = "";
-    if (!file) return;
+    if (!file || !targetConversationId) return;
 
     setPhotoError("");
     setPhotoPreparing(true);
     try {
       const preparedPhoto = await prepareMessagePhoto(file);
+      if (selectedIdRef.current !== targetConversationId) return;
       const previewUrl = URL.createObjectURL(preparedPhoto);
       setSelectedPhoto({ file: preparedPhoto, previewUrl });
     } catch (error) {
@@ -2038,8 +2040,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   async function sendMessage(event) {
     event.preventDefault();
     const body = draft.trim();
+    const targetConversationId = selectedId;
     const photo = selectedPhoto?.file || null;
-    if ((!body && !photo) || !selectedId || sending || photoPreparing || loadingBlocks || conversationUnavailable) return;
+    if ((!body && !photo) || !targetConversationId || sending || photoPreparing || loadingBlocks || conversationUnavailable) return;
 
     stopLocalTyping();
     setSending(true);
@@ -2049,7 +2052,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     try {
       if (photo) {
         const formData = new FormData();
-        formData.set("conversation_id", selectedId);
+        formData.set("conversation_id", targetConversationId);
         formData.set("photo", photo, "photo.jpg");
 
         const { data: uploadResult, error: uploadError } = await supabase.functions.invoke(
@@ -2066,7 +2069,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       const { data, error } = await supabase
         .from("messages")
         .insert({
-          conversation_id: selectedId,
+          conversation_id: targetConversationId,
           sender_id: profile.id,
           body,
           image_path: uploadedPhotoPath,
@@ -2077,13 +2080,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
       if (error) throw error;
 
-      setDraft("");
-      setSelectedPhoto(null);
-      setPhotoError("");
-      setMessages((current) =>
-        current.some((item) => item.id === data.id) ? current : [...current, data]
-      );
-      setLastMessages((current) => ({ ...current, [selectedId]: data }));
+      if (selectedIdRef.current === targetConversationId) {
+        setDraft("");
+        setSelectedPhoto(null);
+        setPhotoError("");
+        setMessages((current) =>
+          current.some((item) => item.id === data.id) ? current : [...current, data]
+        );
+      }
+      setLastMessages((current) => ({ ...current, [targetConversationId]: data }));
     } catch (error) {
       if (uploadedPhotoPath) {
         const { error: cleanupError } = await supabase
