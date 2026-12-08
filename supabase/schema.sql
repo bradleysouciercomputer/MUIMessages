@@ -1329,3 +1329,50 @@ create policy "Users can delete their own message photos"
         and ((select auth.uid()) = c.user_a or (select auth.uid()) = c.user_b)
     )
   );
+
+
+-- Durable cleanup for message photos.
+-- The trigger records every deleted message's photo path in the same database
+-- transaction, including deletes caused by FK cascades. The Edge Function then
+-- removes the object through the Storage API and retries any failures.
+create schema if not exists private;
+revoke all on schema private from public, anon, authenticated;
+
+create table if not exists public.message_photo_cleanup (
+  object_path text primary key,
+  attempts integer not null default 0 check (attempts >= 0),
+  created_at timestamptz not null default now(),
+  last_attempt_at timestamptz,
+  last_error text
+);
+
+create index if not exists message_photo_cleanup_created_at_idx
+  on public.message_photo_cleanup (created_at);
+
+alter table public.message_photo_cleanup enable row level security;
+revoke all on table public.message_photo_cleanup from public, anon, authenticated;
+grant all on table public.message_photo_cleanup to service_role;
+
+create or replace function private.enqueue_deleted_message_photo()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog
+as $function$
+begin
+  if old.image_path is not null then
+    insert into public.message_photo_cleanup (object_path)
+    values (old.image_path)
+    on conflict (object_path) do nothing;
+  end if;
+  return old;
+end;
+$function$;
+
+revoke all on function private.enqueue_deleted_message_photo() from public, anon, authenticated;
+
+drop trigger if exists enqueue_deleted_message_photo_cleanup on public.messages;
+create trigger enqueue_deleted_message_photo_cleanup
+  after delete on public.messages
+  for each row
+  execute function private.enqueue_deleted_message_photo();
