@@ -270,3 +270,17 @@ body {
     opacity: 0.75;
   }
 }
+
+
+.message-composer-shell {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.message-composer .MuiInputBase-root {
+  min-width: 0;
+}
+
+.message-composer .MuiIconButton-root {
+  flex: 0 0 40px;
+}
