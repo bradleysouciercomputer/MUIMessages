@@ -2059,7 +2059,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           "upload-message-photo",
           { body: formData }
         );
-        if (uploadError) throw uploadError;
+        if (uploadError) {
+          let uploadMessage = uploadError.message || "The photo upload failed. Please try again.";
+          try {
+            if (uploadError.context && typeof uploadError.context.clone === "function") {
+              const responseBody = await uploadError.context.clone().json();
+              if (typeof responseBody?.error === "string") uploadMessage = responseBody.error;
+            }
+          } catch {
+            // Keep the SDK error when the response body isn't JSON.
+          }
+          throw new Error(uploadMessage);
+        }
         if (!uploadResult?.path || uploadResult.contentType !== "image/jpeg") {
           throw new Error("The photo upload didn't return a valid image.");
         }
@@ -2701,6 +2712,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                             setPhotoError("");
                           }}
                           disabled={sending}
+                          sx={{
+                            width: 40,
+                            height: 40,
+                            minWidth: 40,
+                            minHeight: 40,
+                            flex: "0 0 40px",
+                            p: 1,
+                            borderRadius: "50%",
+                            boxSizing: "border-box"
+                          }}
                         >
                           <CloseIcon />
                         </IconButton>
