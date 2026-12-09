@@ -1376,3 +1376,21 @@ create trigger enqueue_deleted_message_photo_cleanup
   after delete on public.messages
   for each row
   execute function private.enqueue_deleted_message_photo();
+
+
+-- OpenAI omni-moderation enforcement:
+-- Client-side writes are disabled for content that must pass server-side
+-- moderation. The authenticated Edge Functions use the server/admin client
+-- only after OpenAI returns an unflagged moderation result.
+revoke insert, update on public.messages from authenticated;
+drop policy if exists "Conversation members can send their own messages" on public.messages;
+drop policy if exists "Users can edit their own messages" on public.messages;
+
+revoke update on public.profile_details from authenticated;
+drop policy if exists "Users can update their own profile details" on public.profile_details;
+
+drop policy if exists "Users can upload their own profile avatars" on storage.objects;
+update storage.buckets
+set allowed_mime_types = array['image/jpeg']::text[],
+    file_size_limit = 5242880
+where id = 'avatars';
