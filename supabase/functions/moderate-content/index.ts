@@ -37,11 +37,15 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Unexpected moderation error.";
 }
 
+type ConversationVerification =
+  | { ok: true; conversation: any; peerId: string }
+  | { ok: false; response: Response };
+
 async function verifyConversation(
   userSupabase: any,
   userId: string,
   conversationId: string,
-) {
+): Promise<ConversationVerification> {
   const { data: conversation, error: conversationError } = await userSupabase
     .from("conversations")
     .select("id, user_a, user_b")
@@ -50,7 +54,7 @@ async function verifyConversation(
 
   if (conversationError) throw conversationError;
   if (!conversation || (conversation.user_a !== userId && conversation.user_b !== userId)) {
-    return { error: jsonResponse(403, { error: "You don't have access to this conversation." }) };
+    return { ok: false, response: jsonResponse(403, { error: "You don't have access to this conversation." }) };
   }
 
   const peerId = conversation.user_a === userId ? conversation.user_b : conversation.user_a;
@@ -61,7 +65,7 @@ async function verifyConversation(
 
   if (profilesError) throw profilesError;
   if (!profiles || profiles.length !== 2 || profiles.some((profile: any) => profile.is_deleted)) {
-    return { error: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
+    return { ok: false, response: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
   }
 
   const blockFilter =
@@ -78,7 +82,7 @@ async function verifyConversation(
     return { error: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
   }
 
-  return { conversation, peerId };
+  return { ok: true, conversation, peerId };
 }
 
 async function updateProfile(
@@ -244,7 +248,7 @@ async function sendMessage(
   }
 
   const verified = await verifyConversation(userSupabase, userId, conversationId);
-  if (verified.error) return verified.error;
+  if (!verified.ok) return verified.response;
 
   if (text) {
     const moderation = await moderateWithOmni(text);
