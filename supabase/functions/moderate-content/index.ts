@@ -1,0 +1,423 @@
+import { createSupabaseContext } from "npm:@supabase/server";
+import {
+  imageDataUrl,
+  moderateWithOmni,
+  OmniModerationError,
+} from "../_shared/omni_moderation.ts";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024;
+const MESSAGE_PHOTO_BUCKET = "message-photos";
+
+function jsonResponse(status: number, body: Record<string, unknown>) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function isJpeg(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 16 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff &&
+    bytes[bytes.length - 2] === 0xff &&
+    bytes[bytes.length - 1] === 0xd9
+  );
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Unexpected moderation error.";
+}
+
+async function verifyConversation(
+  userSupabase: any,
+  userId: string,
+  conversationId: string,
+) {
+  const { data: conversation, error: conversationError } = await userSupabase
+    .from("conversations")
+    .select("id, user_a, user_b")
+    .eq("id", conversationId)
+    .maybeSingle();
+
+  if (conversationError) throw conversationError;
+  if (!conversation || (conversation.user_a !== userId && conversation.user_b !== userId)) {
+    return { error: jsonResponse(403, { error: "You don't have access to this conversation." }) };
+  }
+
+  const peerId = conversation.user_a === userId ? conversation.user_b : conversation.user_a;
+  const { data: profiles, error: profilesError } = await userSupabase
+    .from("profiles")
+    .select("id, is_deleted")
+    .in("id", [userId, peerId]);
+
+  if (profilesError) throw profilesError;
+  if (!profiles || profiles.length !== 2 || profiles.some((profile: any) => profile.is_deleted)) {
+    return { error: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
+  }
+
+  const blockFilter =
+    "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
+    "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
+  const { data: blocks, error: blocksError } = await userSupabase
+    .from("user_blocks")
+    .select("blocker_id")
+    .or(blockFilter)
+    .limit(1);
+
+  if (blocksError) throw blocksError;
+  if (blocks?.length) {
+    return { error: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
+  }
+
+  return { conversation, peerId };
+}
+
+async function updateProfile(
+  request: Request,
+  userSupabase: any,
+  admin: any,
+  userId: string,
+) {
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return jsonResponse(400, { error: "The profile update request is invalid." });
+  }
+
+  const displayName = String(form.get("display_name") || "").trim();
+  const bio = String(form.get("bio") || "").trim();
+  const removeAvatar = form.get("remove_avatar") === "true";
+  const avatarValue = form.get("avatar");
+  const avatar = avatarValue instanceof File ? avatarValue : null;
+
+  if (!displayName || displayName.length > 40) {
+    return jsonResponse(400, { error: "Enter a display name up to 40 characters long." });
+  }
+  if (bio.length > 280) {
+    return jsonResponse(400, { error: "Your bio must be 280 characters or fewer." });
+  }
+  if (avatar && (
+    avatar.type !== "image/jpeg" ||
+    avatar.size <= 0 ||
+    avatar.size > MAX_PROFILE_PHOTO_BYTES
+  )) {
+    return jsonResponse(415, { error: "Profile photos must be processed JPG images up to 5 MB." });
+  }
+
+  const { data: identity, error: identityError } = await userSupabase
+    .from("profiles")
+    .select("id, is_deleted")
+    .eq("id", userId)
+    .maybeSingle();
+
+  if (identityError) throw identityError;
+  if (!identity || identity.is_deleted) {
+    return jsonResponse(403, { error: "This account cannot update its profile." });
+  }
+
+  const { data: current, error: currentError } = await userSupabase
+    .from("profile_details")
+    .select("id, avatar_path")
+    .eq("id", userId)
+    .maybeSingle();
+
+  if (currentError) throw currentError;
+  if (!current) return jsonResponse(404, { error: "Your profile could not be found." });
+
+  let avatarBytes: Uint8Array | null = null;
+  if (avatar) {
+    avatarBytes = new Uint8Array(await avatar.arrayBuffer());
+    if (!isJpeg(avatarBytes)) {
+      return jsonResponse(415, { error: "The profile photo is not a valid processed JPG." });
+    }
+  }
+
+  const moderationInputs: Array<
+    { type: "text"; text: string } |
+    { type: "image_url"; image_url: { url: string } }
+  > = [
+    {
+      type: "text",
+      text: "Profile display name:\n" + displayName + "\nProfile bio:\n" + bio,
+    },
+  ];
+
+  if (avatarBytes && avatar) {
+    moderationInputs.push({
+      type: "image_url",
+      image_url: { url: imageDataUrl(avatarBytes, "image/jpeg") },
+    });
+  }
+
+  const moderation = await moderateWithOmni(moderationInputs);
+  if (moderation.flagged) {
+    return jsonResponse(422, {
+      error: "Your profile update was flagged by AI moderation. Please revise the name, bio, or photo and try again.",
+      code: "CONTENT_MODERATED",
+      categories: Object.keys(moderation.categories),
+    });
+  }
+
+  let nextAvatarPath = removeAvatar ? null : current.avatar_path;
+  let uploadedAvatarPath: string | null = null;
+
+  if (avatarBytes) {
+    uploadedAvatarPath = userId + "/" + crypto.randomUUID() + ".jpg";
+    const { error: uploadError } = await admin.storage
+      .from("avatars")
+      .upload(uploadedAvatarPath, avatarBytes, {
+        contentType: "image/jpeg",
+        cacheControl: "60",
+        upsert: false,
+      });
+
+    if (uploadError) throw uploadError;
+    nextAvatarPath = uploadedAvatarPath;
+  }
+
+  const { data: updated, error: updateError } = await admin
+    .from("profile_details")
+    .update({
+      display_name: displayName,
+      bio,
+      avatar_path: nextAvatarPath,
+    })
+    .eq("id", userId)
+    .select("id, display_name, bio, avatar_path")
+    .single();
+
+  if (updateError || !updated) {
+    if (uploadedAvatarPath) {
+      const { error: cleanupError } = await admin.storage
+        .from("avatars")
+        .remove([uploadedAvatarPath]);
+      if (cleanupError) console.error("Could not clean up rejected profile upload", cleanupError.message);
+    }
+    if (updateError) throw updateError;
+    throw new Error("The profile could not be saved.");
+  }
+
+  let avatarCleanupWarning = false;
+  if (current.avatar_path && current.avatar_path !== nextAvatarPath) {
+    const { error: removeOldError } = await admin.storage
+      .from("avatars")
+      .remove([current.avatar_path]);
+    if (removeOldError) {
+      avatarCleanupWarning = true;
+      console.error("Could not remove replaced profile photo", {
+        userId,
+        error: removeOldError.message,
+      });
+    }
+  }
+
+  return jsonResponse(200, { profile: updated, avatarCleanupWarning });
+}
+
+async function sendMessage(
+  body: Record<string, unknown>,
+  userSupabase: any,
+  admin: any,
+  userId: string,
+) {
+  const conversationId = body.conversation_id;
+  const text = typeof body.body === "string" ? body.body.trim() : "";
+  const imagePath = body.image_path === null || body.image_path === undefined
+    ? null
+    : body.image_path;
+
+  if (typeof conversationId !== "string" || !UUID_PATTERN.test(conversationId)) {
+    return jsonResponse(400, { error: "The conversation is invalid." });
+  }
+  if (typeof body.body !== "string" || text.length > 4000 || (!text && !imagePath)) {
+    return jsonResponse(400, { error: "Enter a message or attach a photo." });
+  }
+
+  const verified = await verifyConversation(userSupabase, userId, conversationId);
+  if (verified.error) return verified.error;
+
+  if (text) {
+    const moderation = await moderateWithOmni(text);
+    if (moderation.flagged) {
+      return jsonResponse(422, {
+        error: "This message was flagged by AI moderation. Please revise it and try again.",
+        code: "CONTENT_MODERATED",
+        categories: Object.keys(moderation.categories),
+      });
+    }
+  }
+
+  if (imagePath !== null) {
+    if (typeof imagePath !== "string") {
+      return jsonResponse(400, { error: "The photo attachment is invalid." });
+    }
+    const parts = imagePath.split("/");
+    if (
+      parts.length !== 3 ||
+      parts[0] !== conversationId ||
+      parts[1] !== userId ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/i.test(parts[2])
+    ) {
+      return jsonResponse(400, { error: "The photo attachment is invalid." });
+    }
+
+    const { data: existingMessage, error: existingMessageError } = await admin
+      .from("messages")
+      .select("id")
+      .eq("image_path", imagePath)
+      .limit(1)
+      .maybeSingle();
+
+    if (existingMessageError) throw existingMessageError;
+    if (existingMessage) {
+      return jsonResponse(409, { error: "This photo has already been attached to a message." });
+    }
+
+    const parentPath = parts[0] + "/" + parts[1];
+    const { data: objects, error: listError } = await admin.storage
+      .from(MESSAGE_PHOTO_BUCKET)
+      .list(parentPath, { search: parts[2], limit: 50 });
+
+    if (listError) throw listError;
+    if (!(objects || []).some((item: any) => item.name === parts[2] && (item.id || item.metadata))) {
+      return jsonResponse(404, { error: "The uploaded photo could not be found. Please choose it again." });
+    }
+  }
+
+  const { data: message, error: insertError } = await admin
+    .from("messages")
+    .insert({
+      conversation_id: conversationId,
+      sender_id: userId,
+      body: text,
+      image_path: imagePath,
+      image_content_type: imagePath ? "image/jpeg" : null,
+    })
+    .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
+    .single();
+
+  if (insertError) throw insertError;
+  return jsonResponse(200, { message });
+}
+
+async function editMessage(
+  body: Record<string, unknown>,
+  userSupabase: any,
+  admin: any,
+  userId: string,
+) {
+  const messageId = body.message_id;
+  const text = typeof body.body === "string" ? body.body.trim() : "";
+  if (typeof messageId !== "string" || !UUID_PATTERN.test(messageId)) {
+    return jsonResponse(400, { error: "The message is invalid." });
+  }
+  if (!text || text.length > 4000) {
+    return jsonResponse(400, { error: "Messages must contain 1–4000 characters." });
+  }
+
+  const { data: message, error: messageError } = await userSupabase
+    .from("messages")
+    .select("id, conversation_id, sender_id")
+    .eq("id", messageId)
+    .maybeSingle();
+
+  if (messageError) throw messageError;
+  if (!message || message.sender_id !== userId) {
+    return jsonResponse(404, { error: "This message could not be found." });
+  }
+
+  const verified = await verifyConversation(userSupabase, userId, message.conversation_id);
+  if (verified.error) return verified.error;
+
+  const moderation = await moderateWithOmni(text);
+  if (moderation.flagged) {
+    return jsonResponse(422, {
+      error: "This edited message was flagged by AI moderation. Please revise it and try again.",
+      code: "CONTENT_MODERATED",
+      categories: Object.keys(moderation.categories),
+    });
+  }
+
+  const { data: updated, error: updateError } = await admin
+    .from("messages")
+    .update({ body: text })
+    .eq("id", messageId)
+    .eq("sender_id", userId)
+    .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
+    .single();
+
+  if (updateError) throw updateError;
+  return jsonResponse(200, { message: updated });
+}
+
+Deno.serve(async (request: Request) => {
+  if (request.method === "OPTIONS") {
+    return new Response("ok", { headers: corsHeaders });
+  }
+  if (request.method !== "POST") return jsonResponse(405, { error: "Method not allowed." });
+
+  let stage = "authentication";
+  try {
+    const { data: context, error: contextError } = await createSupabaseContext(
+      request,
+      { auth: "user" },
+    );
+    if (contextError || !context) {
+      return jsonResponse(contextError?.status || 401, {
+        error: "Your session could not be verified. Please sign in again.",
+      });
+    }
+
+    const userSupabase = context.supabase;
+    const admin = context.supabaseAdmin;
+    const userId = context.userClaims?.id;
+    if (typeof userId !== "string" || !userId) {
+      return jsonResponse(401, { error: "A signed-in account is required." });
+    }
+
+    const contentType = request.headers.get("content-type") || "";
+    if (contentType.toLowerCase().includes("multipart/form-data")) {
+      stage = "profile validation and moderation";
+      return await updateProfile(request, userSupabase, admin, userId);
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await request.json();
+    } catch {
+      return jsonResponse(400, { error: "The request body is invalid." });
+    }
+
+    if (body.action === "send-message") {
+      stage = "message validation and moderation";
+      return await sendMessage(body, userSupabase, admin, userId);
+    }
+    if (body.action === "edit-message") {
+      stage = "message edit validation and moderation";
+      return await editMessage(body, userSupabase, admin, userId);
+    }
+
+    return jsonResponse(400, { error: "The moderation action is invalid." });
+  } catch (error) {
+    if (error instanceof OmniModerationError) {
+      console.error("Moderation service unavailable", { stage, status: error.status });
+      return jsonResponse(error.status, { error: error.message, code: "MODERATION_UNAVAILABLE" });
+    }
+
+    console.error("moderate-content failed", { stage, error: errorMessage(error) });
+    return jsonResponse(500, {
+      error: "Your content could not be saved. Please try again.",
+      code: "CONTENT_SAVE_FAILED",
+    });
+  }
+});
