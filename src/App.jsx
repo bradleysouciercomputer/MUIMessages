@@ -780,7 +780,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
 
             {editing ? (
               <Stack direction="row" spacing={1} justifyContent="center">
-                <Button component="label" type="button" variant="outlined" size="small">
+                <Button component="label" type="button" variant="outlined" size="small" disabled={avatarPreparing || busy}>
                   Choose photo
                   <input
                     hidden
@@ -837,6 +837,9 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
                   maxRows={5}
                   fullWidth
                 />
+                <Typography variant="caption" color="text.secondary">
+                  Your display name, bio, and profile photo are checked by automatic content moderation before saving.
+                </Typography>
                 <Box>
                   <Typography variant="body2" color="text.secondary">
                     Username
@@ -875,12 +878,12 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
         <DialogActions>
           {editing ? (
             <>
-              <Button type="button" onClick={cancelEditing} disabled={busy}>Cancel</Button>
+              <Button type="button" onClick={cancelEditing} disabled={busy || avatarPreparing}>Cancel</Button>
               <Button
                 type="button"
                 variant="contained"
                 onClick={saveProfile}
-                disabled={busy || !displayName.trim()}
+                disabled={busy || avatarPreparing || !displayName.trim()}
               >
                 {busy ? "Saving…" : "Save"}
               </Button>
