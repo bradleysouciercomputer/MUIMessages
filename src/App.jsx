@@ -446,6 +446,20 @@ function AuthScreen({ colorMode, onToggleColorMode }) {
     setBusy(true);
     try {
       if (isSignUp) {
+        const { data: moderationResult, error: moderationError } = await supabase.functions.invoke(
+          "moderate-signup",
+          { body: { username: cleanUsername, display_name: cleanDisplayName } }
+        );
+        if (moderationError) {
+          throw new Error(await readFunctionErrorMessage(
+            moderationError,
+            "Your sign-up details couldn't be checked. Please try again."
+          ));
+        }
+        if (!moderationResult?.allowed) {
+          throw new Error("Your sign-up details couldn't be approved by AI moderation.");
+        }
+
         const confirmationRedirect = new URL(import.meta.env.BASE_URL, window.location.origin).toString();
         const { data, error: signUpError } = await supabase.auth.signUp({
           email: cleanEmail,
