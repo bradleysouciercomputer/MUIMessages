@@ -1,3 +1,8 @@
+import {
+  imageDataUrl,
+  moderateWithOmni,
+  OmniModerationError,
+} from "../_shared/omni_moderation.ts";
 import { createSupabaseContext } from "npm:@supabase/server";
 
 const corsHeaders = {
@@ -184,6 +189,19 @@ Deno.serve(async (request: Request) => {
       return jsonResponse(403, { error: "Messaging is unavailable in this conversation." });
     }
 
+    stage = "photo moderation";
+    const moderation = await moderateWithOmni([{
+      type: "image_url",
+      image_url: { url: imageDataUrl(bytes, "image/jpeg") },
+    }]);
+    if (moderation.flagged) {
+      return jsonResponse(422, {
+        error: "This photo was flagged by AI moderation and was not sent. Please choose a different photo.",
+        code: "CONTENT_MODERATED",
+        categories: Object.keys(moderation.categories),
+      });
+    }
+
     stage = "photo storage";
     const path = conversationId + "/" + userId + "/" + crypto.randomUUID() + ".jpg";
     const { error: uploadError } = await admin.storage
@@ -197,6 +215,10 @@ Deno.serve(async (request: Request) => {
     if (uploadError) throw uploadError;
     return jsonResponse(200, { path, contentType: "image/jpeg" });
   } catch (error) {
+    if (error instanceof OmniModerationError) {
+      console.error("Message-photo moderation unavailable", { status: error.status });
+      return jsonResponse(error.status, { error: error.message, code: "MODERATION_UNAVAILABLE" });
+    }
     const message = error instanceof Error ? error.message : "Unknown upload error";
     const code = typeof error === "object" && error !== null && "code" in error
       ? String((error as { code?: unknown }).code || "")
