@@ -218,6 +218,21 @@ function MessagePhoto({ path, onOpen }) {
   );
 }
 
+
+async function readFunctionErrorMessage(error, fallback) {
+  let message = error?.message || fallback;
+  const response = error?.context;
+  if (response && typeof response.clone === "function") {
+    try {
+      const body = await response.clone().json();
+      if (typeof body?.error === "string") message = body.error;
+    } catch {
+      // Keep the SDK message when no JSON response body is available.
+    }
+  }
+  return message;
+}
+
 function initials(value) {
   return (value || "?")
     .trim()
@@ -626,6 +641,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
   const [removeAvatar, setRemoveAvatar] = useState(false);
   const [previewUrl, setPreviewUrl] = useState("");
   const [busy, setBusy] = useState(false);
+  const [avatarPreparing, setAvatarPreparing] = useState(false);
   const [error, setError] = useState("");
   const storedAvatarUrl = useAvatarUrl(profileToShow?.avatar_path);
 
@@ -656,24 +672,34 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
     removeAvatar ? undefined : storedAvatarUrl || undefined
   );
 
-  function choosePhoto(event) {
+  async function choosePhoto(event) {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
 
-    const supportedTypes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
-    if (!supportedTypes.includes(file.type)) {
-      setError("Choose a JPG, PNG, WebP, or GIF image.");
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      setError("Choose a JPG, PNG, or WebP image. Animated images are not accepted.");
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
+    if (file.size <= 0 || file.size > 5 * 1024 * 1024) {
       setError("Profile photos must be 5 MB or smaller.");
       return;
     }
 
     setError("");
-    setAvatarFile(file);
-    setRemoveAvatar(false);
+    setAvatarPreparing(true);
+    try {
+      const normalizedPhoto = await prepareMessagePhoto(file);
+      if (normalizedPhoto.size > 5 * 1024 * 1024) {
+        throw new Error("The processed profile photo must be 5 MB or smaller.");
+      }
+      setAvatarFile(normalizedPhoto);
+      setRemoveAvatar(false);
+    } catch (photoError) {
+      setError(photoError.message || "This profile photo couldn't be processed.");
+    } finally {
+      setAvatarPreparing(false);
+    }
   }
 
   function cancelEditing() {
@@ -697,61 +723,32 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
       setError("Your bio must be 280 characters or fewer.");
       return;
     }
-    if (busy) return;
+    if (busy || avatarPreparing) return;
 
     setBusy(true);
     setError("");
-    let uploadedPath = null;
 
     try {
-      let nextAvatarPath = removeAvatar ? null : profileToShow.avatar_path;
+      const formData = new FormData();
+      formData.set("action", "update-profile");
+      formData.set("display_name", cleanDisplayName);
+      formData.set("bio", cleanBio);
+      formData.set("remove_avatar", String(removeAvatar));
+      if (avatarFile) formData.set("avatar", avatarFile, "avatar.jpg");
 
-      if (avatarFile) {
-        const extensions = {
-          "image/jpeg": "jpg",
-          "image/png": "png",
-          "image/webp": "webp",
-          "image/gif": "gif"
-        };
-        uploadedPath = profileToShow.id + "/" + Date.now() + "-" +
-          Math.random().toString(36).slice(2) + "." + extensions[avatarFile.type];
-
-        const { error: uploadError } = await supabase.storage
-          .from("avatars")
-          .upload(uploadedPath, avatarFile, {
-            cacheControl: "60",
-            contentType: avatarFile.type,
-            upsert: false
-          });
-        if (uploadError) throw uploadError;
-        nextAvatarPath = uploadedPath;
-      }
-
-      const { data, error: updateError } = await supabase
-        .from("profile_details")
-        .update({
-          display_name: cleanDisplayName,
-          bio: cleanBio,
-          avatar_path: nextAvatarPath
-        })
-        .eq("id", profileToShow.id)
-        .select("id, display_name, bio, avatar_path")
-        .single();
-
+      const { data, error: updateError } = await supabase.functions.invoke(
+        "moderate-content",
+        { body: formData }
+      );
       if (updateError) {
-        if (uploadedPath) {
-          await supabase.storage.from("avatars").remove([uploadedPath]);
-          uploadedPath = null;
-        }
-        throw updateError;
+        throw new Error(await readFunctionErrorMessage(updateError, "Your profile couldn't be saved."));
       }
+      if (!data?.profile) throw new Error("The profile update did not return a saved profile.");
 
-      onSaved({ ...profileToShow, ...data });
-
-      if (profileToShow.avatar_path && profileToShow.avatar_path !== nextAvatarPath) {
-        await supabase.storage.from("avatars").remove([profileToShow.avatar_path]);
+      onSaved({ ...profileToShow, ...data.profile });
+      if (data.avatarCleanupWarning) {
+        console.warn("The previous profile photo could not be removed from storage.");
       }
-
       onClose();
     } catch (saveError) {
       setError(saveError.message || "Your profile couldn't be saved.");
@@ -788,7 +785,7 @@ function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSave
                   <input
                     hidden
                     type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    accept="image/jpeg,image/png,image/webp"
                     onChange={choosePhoto}
                   />
                 </Button>
@@ -2117,19 +2114,23 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         uploadedPhotoPath = uploadResult.path;
       }
 
-      const { data, error } = await supabase
-        .from("messages")
-        .insert({
-          conversation_id: targetConversationId,
-          sender_id: profile.id,
-          body,
-          image_path: uploadedPhotoPath,
-          image_content_type: uploadedPhotoPath ? "image/jpeg" : null
-        })
-        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
-        .single();
+      const { data: sendResult, error } = await supabase.functions.invoke(
+        "moderate-content",
+        {
+          body: {
+            action: "send-message",
+            conversation_id: targetConversationId,
+            body,
+            image_path: uploadedPhotoPath
+          }
+        }
+      );
 
-      if (error) throw error;
+      if (error) {
+        throw new Error(await readFunctionErrorMessage(error, "Your message couldn't be sent."));
+      }
+      if (!sendResult?.message) throw new Error("The message was not saved.");
+      const data = sendResult.message;
 
       if (selectedIdRef.current === targetConversationId) {
         setDraft("");
@@ -2239,30 +2240,34 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     setEditBusy(true);
     setPageError("");
-    const { data, error } = await supabase
-      .from("messages")
-      .update({ body })
-      .eq("id", editingMessage.id)
-      .eq("sender_id", profile.id)
-      .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
-      .single();
-
-    if (error) {
-      setPageError(error.message || "Your message couldn't be edited.");
-    } else {
-      setMessages((current) =>
-        current.map((item) => item.id === data.id ? data : item)
+    try {
+      const { data: editResult, error } = await supabase.functions.invoke(
+        "moderate-content",
+        { body: { action: "edit-message", message_id: editingMessage.id, body } }
       );
-      setLastMessages((current) => (
-        current[data.conversation_id]?.id === data.id
-          ? { ...current, [data.conversation_id]: data }
-          : current
-      ));
-      setEditingMessage(null);
-      setEditBody("");
-      setMessageActionTarget(null);
+      if (error) {
+        setPageError(await readFunctionErrorMessage(error, "Your message couldn't be edited."));
+      } else if (!editResult?.message) {
+        setPageError("Your message couldn't be edited. Please try again.");
+      } else {
+        const data = editResult.message;
+        setMessages((current) =>
+          current.map((item) => item.id === data.id ? data : item)
+        );
+        setLastMessages((current) => (
+          current[data.conversation_id]?.id === data.id
+            ? { ...current, [data.conversation_id]: data }
+            : current
+        ));
+        setEditingMessage(null);
+        setEditBody("");
+        setMessageActionTarget(null);
+      }
+    } catch (editError) {
+      setPageError(editError.message || "Your message couldn't be edited.");
+    } finally {
+      setEditBusy(false);
     }
-    setEditBusy(false);
   }
 
   async function confirmDeleteMessage() {
