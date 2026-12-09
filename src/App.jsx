@@ -50,6 +50,91 @@ const MESSAGE_PHOTO_BUCKET = "message-photos";
 const MESSAGE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
 const MESSAGE_PHOTO_SOURCE_MAX_BYTES = 16 * 1024 * 1024;
 
+const ABOUT_BLANK_STORAGE_KEY = "mui-messages-about-blank";
+
+function openAboutBlankShell(targetUrl) {
+  let blankWindow;
+  try {
+    // Run synchronously inside the user's click so popup blockers recognize
+    // this as a user-initiated tab.
+    blankWindow = window.open("about:blank", "mui-messages-about-blank");
+    if (!blankWindow) return false;
+
+    const doc = blankWindow.document;
+    doc.open();
+    doc.write(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MUI Messages</title>
+  <style>
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #fff; }
+    #mui-messages-frame { display: block; width: 100%; height: 100%; border: 0; }
+    #mui-messages-fallback {
+      display: none; position: fixed; inset: 0; z-index: 2; box-sizing: border-box;
+      padding: 28px; place-content: center; justify-items: center; gap: 12px;
+      background: #fff; color: #222; font: 16px/1.5 Arial, sans-serif; text-align: center;
+    }
+    #mui-messages-fallback a { color: #1976d2; }
+  </style>
+</head>
+<body>
+  <iframe id="mui-messages-frame" title="MUI Messages"></iframe>
+  <main id="mui-messages-fallback" role="alert">
+    <strong>MUI Messages couldn't open in this blank tab.</strong>
+    <span>Your browser or an extension may be blocking embedded pages.</span>
+    <a id="mui-messages-normal-link">Open the regular site</a>
+  </main>
+</body>
+</html>`);
+    doc.close();
+
+    const frame = doc.getElementById("mui-messages-frame");
+    const fallback = doc.getElementById("mui-messages-fallback");
+    const regularLink = doc.getElementById("mui-messages-normal-link");
+    if (!frame || !fallback || !regularLink) {
+      blankWindow.close();
+      return false;
+    }
+
+    regularLink.href = targetUrl;
+    frame.addEventListener("error", () => {
+      fallback.style.display = "grid";
+    }, { once: true });
+    frame.addEventListener("load", () => {
+      try {
+        const loadedUrl = frame.contentWindow.location.href;
+        if (!loadedUrl || loadedUrl === "about:blank") {
+          fallback.style.display = "grid";
+        }
+      } catch {
+        fallback.style.display = "grid";
+      }
+    }, { once: true });
+
+    frame.src = targetUrl;
+    blankWindow.focus();
+    return true;
+  } catch (error) {
+    try {
+      blankWindow?.close();
+    } catch {
+      // Ignore a window that the browser has already closed.
+    }
+    console.warn("Could not open the about:blank tab:", error);
+    return false;
+  }
+}
+
+function isInsideAboutBlankShell() {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return false;
+  }
+}
+
 function asciiAt(bytes, offset, length) {
   return String.fromCharCode(...bytes.subarray(offset, offset + length));
 }
@@ -1036,6 +1121,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     };
   }, [profile?.id]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aboutBlankEnabled, setAboutBlankEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem(ABOUT_BLANK_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [aboutBlankError, setAboutBlankError] = useState("");
+  const insideAboutBlankShell = isInsideAboutBlankShell();
   const [showOwnTypingIndicator, setShowOwnTypingIndicator] = useState(() => {
     try {
       return window.localStorage.getItem("mui-messages-show-own-typing") === "true";
@@ -2314,6 +2408,47 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     }
   }
 
+  function updateAboutBlankMode(nextValue) {
+    setAboutBlankError("");
+    setAboutBlankEnabled(nextValue);
+
+    try {
+      window.localStorage.setItem(ABOUT_BLANK_STORAGE_KEY, String(nextValue));
+    } catch {
+      setAboutBlankError("This browser blocked saving the preference. It will only apply in this tab.");
+    }
+
+    if (nextValue) {
+      if (!insideAboutBlankShell) {
+        const opened = openAboutBlankShell(window.location.href);
+        if (!opened) {
+          setAboutBlankError(
+            "Your browser blocked the new tab. Allow pop-ups for this site, then use the Open in about:blank button."
+          );
+        } else {
+          setSettingsOpen(false);
+        }
+      }
+      return;
+    }
+
+    if (insideAboutBlankShell) {
+      try {
+        window.top.location.replace(window.location.href);
+      } catch {
+        setAboutBlankError("The browser blocked leaving the blank tab. Open the regular site from the address bar.");
+      }
+    }
+  }
+
+  function launchAboutBlankFromBanner() {
+    const opened = openAboutBlankShell(window.location.href);
+    if (!opened) {
+      setAboutBlankError("Your browser blocked the new tab. Allow pop-ups for this site and try again.");
+      setSettingsOpen(true);
+    }
+  }
+
   async function updateHideOnlineStatus(nextValue) {
     if (!settingsLoaded || settingsSaving) return;
     const previousValue = hideOnlineStatus;
@@ -2426,6 +2561,20 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       {pageWarning && (
         <Box className="page-alert">
           <Alert severity="warning" onClose={() => setPageWarning("")}>{pageWarning}</Alert>
+        </Box>
+      )}
+      {aboutBlankEnabled && !insideAboutBlankShell && (
+        <Box className="page-alert">
+          <Alert
+            severity="info"
+            action={
+              <Button color="inherit" size="small" onClick={launchAboutBlankFromBanner}>
+                Open
+              </Button>
+            }
+          >
+            About:blank mode is enabled. Open MUI Messages in a blank tab.
+          </Alert>
         </Box>
       )}
 
@@ -2912,6 +3061,19 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         <DialogContent>
           <Stack spacing={1.25} sx={{ pt: 1 }}>
             {settingsError && <Alert severity="warning">{settingsError}</Alert>}
+            {aboutBlankError && <Alert severity="warning">{aboutBlankError}</Alert>}
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={aboutBlankEnabled}
+                  onChange={(event) => updateAboutBlankMode(event.target.checked)}
+                />
+              }
+              label="Open in about:blank"
+            />
+            <Typography variant="body2" color="text.secondary">
+              Opens MUI Messages inside a blank tab. When this mode is on, use the button at the top of the regular page to open it again on future visits. Your browser may block automatic new tabs unless they are opened by a click.
+            </Typography>
             <FormControlLabel
               control={
                 <Switch
