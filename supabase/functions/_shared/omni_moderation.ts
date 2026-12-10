@@ -35,6 +35,7 @@ export async function moderateWithOmni(
 ): Promise<OmniModerationSummary> {
   const apiKey = Deno.env.get("OPENAI_API_KEY")?.trim();
   if (!apiKey) {
+    console.error("OpenAI moderation configuration error", { apiKeyPresent: false });
     throw new OmniModerationError(
       "AI moderation is not configured yet. Please contact the site owner.",
       503,
@@ -55,7 +56,12 @@ export async function moderateWithOmni(
       }),
       signal: AbortSignal.timeout(20_000),
     });
-  } catch {
+  } catch (error) {
+    const item = error instanceof Error ? error : null;
+    console.error("OpenAI moderation network error", {
+      name: item?.name || "unknown",
+      message: item?.message?.slice(0, 200) || "Request failed before a response was received.",
+    });
     throw new OmniModerationError(
       "AI moderation is temporarily unavailable. Your content was not saved. Please try again.",
       503,
@@ -63,10 +69,38 @@ export async function moderateWithOmni(
   }
 
   if (!response.ok) {
-    // Never expose the API key or raw provider response to the browser.
-    const message = response.status === 401
-      ? "AI moderation is not configured correctly. Please contact the site owner."
-      : "AI moderation is temporarily unavailable. Your content was not saved. Please try again.";
+    let providerError: Record<string, unknown> = {};
+    try {
+      const payload = await response.clone().json();
+      if (payload?.error && typeof payload.error === "object") {
+        providerError = payload.error;
+      }
+    } catch {
+      // Keep only the HTTP status if the response body is not JSON.
+    }
+
+    const providerCode = typeof providerError.code === "string" ? providerError.code : undefined;
+    const providerType = typeof providerError.type === "string" ? providerError.type : undefined;
+    const providerMessage = typeof providerError.message === "string"
+      ? providerError.message.slice(0, 240)
+      : undefined;
+    console.error("OpenAI moderation API rejected request", {
+      status: response.status,
+      code: providerCode,
+      type: providerType,
+      message: providerMessage,
+    });
+
+    let message = "AI moderation is temporarily unavailable. Your content was not saved. Please try again.";
+    if (response.status === 401) {
+      message = "The OpenAI API key is invalid or was not accepted. Please check the OPENAI_API_KEY secret.";
+    } else if (response.status === 403) {
+      message = "The OpenAI API key does not have access to moderation. Please check the API project and key permissions.";
+    } else if (response.status === 429) {
+      message = "OpenAI is temporarily rate-limiting moderation requests. Please try again shortly.";
+    } else if (response.status === 400) {
+      message = "OpenAI rejected the moderation request. Please try again or contact the site owner.";
+    }
     throw new OmniModerationError(message, 503);
   }
 
