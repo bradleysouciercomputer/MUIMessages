@@ -59,13 +59,13 @@ type ConversationVerification =
   | { ok: false; response: Response };
 
 async function verifyConversation(
-  userSupabase: any,
+  admin: any,
   userId: string,
   conversationId: string,
   markStage: (value: string) => void,
 ): Promise<ConversationVerification> {
   markStage("conversation lookup");
-  const { data: conversation, error: conversationError } = await userSupabase
+  const { data: conversation, error: conversationError } = await admin
     .from("conversations")
     .select("id, user_a, user_b")
     .eq("id", conversationId)
@@ -78,7 +78,7 @@ async function verifyConversation(
 
   const peerId = conversation.user_a === userId ? conversation.user_b : conversation.user_a;
   markStage("conversation profile verification");
-  const { data: profiles, error: profilesError } = await userSupabase
+  const { data: profiles, error: profilesError } = await admin
     .from("profiles")
     .select("id, is_deleted")
     .in("id", [userId, peerId]);
@@ -92,7 +92,7 @@ async function verifyConversation(
   const blockFilter =
     "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
     "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
-  const { data: blocks, error: blocksError } = await userSupabase
+  const { data: blocks, error: blocksError } = await admin
     .from("user_blocks")
     .select("blocker_id")
     .or(blockFilter)
@@ -273,7 +273,7 @@ async function sendMessage(
     return jsonResponse(400, { error: "Enter a message or attach a photo." });
   }
 
-  const verified = await verifyConversation(userSupabase, userId, conversationId, markStage);
+  const verified = await verifyConversation(admin, userId, conversationId, markStage);
   if (!verified.ok) return verified.response;
 
   if (text) {
@@ -362,7 +362,7 @@ async function editMessage(
     return jsonResponse(400, { error: "Messages must contain 1–4000 characters." });
   }
 
-  const { data: message, error: messageError } = await userSupabase
+  const { data: message, error: messageError } = await admin
     .from("messages")
     .select("id, conversation_id, sender_id")
     .eq("id", messageId)
@@ -373,7 +373,7 @@ async function editMessage(
     return jsonResponse(404, { error: "This message could not be found." });
   }
 
-  const verified = await verifyConversation(userSupabase, userId, message.conversation_id, markStage);
+  const verified = await verifyConversation(admin, userId, message.conversation_id, markStage);
   if (!verified.ok) return verified.response;
 
   markStage("OpenAI edited-message moderation");
