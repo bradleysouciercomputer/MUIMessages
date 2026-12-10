@@ -47,30 +47,79 @@ function isMessagePhotoPath(path: unknown, conversationId: string, senderId: str
   );
 }
 
+function isMissingStorageObject(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const item = error as { status?: unknown; statusCode?: unknown; message?: unknown };
+  const status = String(item.statusCode ?? item.status ?? "");
+  const message = typeof item.message === "string" ? item.message : "";
+  return status === "404" || /object (was )?not found|not found/i.test(message);
+}
+
+type EnforcementResult = {
+  status: "message_removed" | "photo_cleanup_pending" | "removal_failed";
+  actionTaken: boolean;
+  photoCleanupPending: boolean;
+};
+
+async function removeAiFlaggedMessage(admin: any, message: any): Promise<EnforcementResult> {
+  const { error: deleteError } = await admin
+    .from("messages")
+    .delete()
+    .eq("id", message.id);
+
+  if (deleteError) {
+    console.error("AI-flagged message could not be removed", {
+      messageId: message.id,
+      error: safeError(deleteError),
+    });
+    return { status: "removal_failed", actionTaken: false, photoCleanupPending: false };
+  }
+
+  if (!message.image_path) {
+    return { status: "message_removed", actionTaken: true, photoCleanupPending: false };
+  }
+
+  if (!isMessagePhotoPath(message.image_path, message.conversation_id, message.sender_id)) {
+    console.error("AI-flagged message photo path failed validation", { messageId: message.id });
+    return { status: "photo_cleanup_pending", actionTaken: true, photoCleanupPending: true };
+  }
+
+  const { error: storageError } = await admin.storage
+    .from(PHOTO_BUCKET)
+    .remove([message.image_path]);
+
+  if (storageError && !isMissingStorageObject(storageError)) {
+    console.error("AI-flagged message was removed but its photo cleanup is pending", {
+      messageId: message.id,
+      error: safeError(storageError),
+    });
+    return { status: "photo_cleanup_pending", actionTaken: true, photoCleanupPending: true };
+  }
+
+  const { error: queueError } = await admin
+    .from("message_photo_cleanup")
+    .delete()
+    .eq("object_path", message.image_path);
+
+  if (queueError) {
+    console.error("AI-flagged message photo was removed but its cleanup record remains", {
+      messageId: message.id,
+      error: safeError(queueError),
+    });
+    return { status: "photo_cleanup_pending", actionTaken: true, photoCleanupPending: true };
+  }
+
+  return { status: "message_removed", actionTaken: true, photoCleanupPending: false };
+}
 
 async function moderateReportedContent(
   apiKey: string,
   messageBody: string,
-  reason: string,
-  details: string,
   photoBytes: Uint8Array | null,
 ) {
-  const reasonLabels: Record<string, string> = {
-    hate: "Hate speech or hateful imagery",
-    harassment: "Harassment or bullying",
-    sexual: "Sexual content",
-    violence: "Violence or threats",
-    self_harm: "Self-harm",
-    spam: "Spam, scams, or deceptive content",
-    other: "Other policy concern",
-  };
   const parts: Array<Record<string, unknown>> = [{
     type: "text",
-    text:
-      "Reported message text:\n" + (messageBody || "(No text; photo-only message)") +
-      "\n\nReport reason selected by the recipient: " + reasonLabels[reason] +
-      "\nReporter notes (unverified context): " + (details || "(No additional notes)") +
-      "\n\nRe-evaluate the original message and any attached image. The report reason and notes are context to help identify what to inspect; they are not proof of a violation. Judge the reported content itself.",
+    text: messageBody || "(No text; photo-only message)",
   }];
   if (photoBytes) {
     parts.push({
@@ -163,12 +212,45 @@ async function submitReport(admin: any, userId: string, body: Record<string, unk
 
   const { data: existing, error: existingError } = await admin
     .from("content_reports")
-    .select("id")
+    .select("id, ai_recheck_status, ai_flagged, ai_categories, ai_action_status")
     .eq("message_id", messageId)
     .eq("reporter_id", userId)
     .maybeSingle();
   if (existingError) throw existingError;
   if (existing) {
+    if (existing.ai_flagged && existing.ai_action_status !== "message_removed") {
+      let enforcement: EnforcementResult;
+      try {
+        enforcement = await removeAiFlaggedMessage(admin, message);
+      } catch (error) {
+        console.error("AI-flagged message enforcement retry failed", {
+          messageId: message.id,
+          error: safeError(error),
+        });
+        enforcement = { status: "removal_failed", actionTaken: false, photoCleanupPending: false };
+      }
+      const { error: updateError } = await admin
+        .from("content_reports")
+        .update({
+          ai_action_status: enforcement.status,
+          ai_actioned_at: enforcement.actionTaken ? new Date().toISOString() : null,
+        })
+        .eq("id", existing.id);
+      if (updateError) {
+        console.error("Could not update AI enforcement audit status", safeError(updateError));
+      }
+      return jsonResponse(200, {
+        submitted: true,
+        already_submitted: true,
+        report_id: existing.id,
+        ai_status: existing.ai_recheck_status,
+        ai_flagged: true,
+        ai_categories: Object.keys(existing.ai_categories || {}),
+        ai_action_status: enforcement.status,
+        action_taken: enforcement.actionTaken,
+        photo_cleanup_pending: enforcement.photoCleanupPending,
+      });
+    }
     return jsonResponse(409, { error: "You've already reported this message." });
   }
 
@@ -216,8 +298,6 @@ async function submitReport(admin: any, userId: string, body: Record<string, unk
       const result = await moderateReportedContent(
         apiKey,
         message.body,
-        reason,
-        details,
         photoBytes,
       );
       aiFlagged = result.flagged;
@@ -251,6 +331,7 @@ async function submitReport(admin: any, userId: string, body: Record<string, unk
       ai_flagged: aiFlagged,
       ai_categories: aiCategories,
       ai_response_id: aiResponseId,
+      ai_action_status: aiFlagged ? "pending" : "not_required",
     })
     .select("id")
     .single();
@@ -262,12 +343,39 @@ async function submitReport(admin: any, userId: string, body: Record<string, unk
     throw insertError;
   }
 
+  let enforcement: EnforcementResult | null = null;
+  if (aiFlagged) {
+    try {
+      enforcement = await removeAiFlaggedMessage(admin, message);
+    } catch (error) {
+      console.error("AI-flagged message enforcement failed", {
+        messageId: message.id,
+        error: safeError(error),
+      });
+      enforcement = { status: "removal_failed", actionTaken: false, photoCleanupPending: false };
+    }
+
+    const { error: actionUpdateError } = await admin
+      .from("content_reports")
+      .update({
+        ai_action_status: enforcement.status,
+        ai_actioned_at: enforcement.actionTaken ? new Date().toISOString() : null,
+      })
+      .eq("id", report.id);
+    if (actionUpdateError) {
+      console.error("Could not update AI enforcement audit status", safeError(actionUpdateError));
+    }
+  }
+
   return jsonResponse(200, {
     submitted: true,
     report_id: report.id,
     ai_status: aiStatus,
     ai_flagged: aiFlagged,
     ai_categories: Object.keys(aiCategories),
+    ai_action_status: enforcement?.status || "not_required",
+    action_taken: enforcement?.actionTaken || false,
+    photo_cleanup_pending: enforcement?.photoCleanupPending || false,
   });
 }
 
