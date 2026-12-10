@@ -1418,8 +1418,22 @@ create table if not exists public.content_reports (
   ai_flagged boolean not null default false,
   ai_categories jsonb not null default '{}'::jsonb,
   ai_response_id text,
+  ai_action_status text not null default 'not_required' check (
+    ai_action_status in (
+      'not_required', 'pending', 'message_removed',
+      'photo_cleanup_pending', 'removal_failed'
+    )
+  ),
+  ai_actioned_at timestamptz,
   created_at timestamptz not null default now()
 );
+alter table public.content_reports
+  add column if not exists ai_action_status text not null default 'not_required'
+    check (ai_action_status in (
+      'not_required', 'pending', 'message_removed',
+      'photo_cleanup_pending', 'removal_failed'
+    )),
+  add column if not exists ai_actioned_at timestamptz;
 alter table public.content_reports enable row level security;
 revoke all on public.content_reports from public, anon, authenticated;
 grant all on public.content_reports to service_role;
