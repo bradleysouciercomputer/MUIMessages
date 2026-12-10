@@ -47,17 +47,7 @@ function isMessagePhotoPath(path: unknown, conversationId: string, senderId: str
   );
 }
 
-async function isModerator(admin: any, userId: string): Promise<boolean> {
-  const { data, error } = await admin
-    .from("content_moderators")
-    .select("user_id")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (error) throw error;
-  return Boolean(data);
-}
 
-async function moderateReportedContent(
   apiKey: string,
   messageBody: string,
   reason: string,
@@ -142,11 +132,11 @@ async function submitReport(admin: any, userId: string, body: Record<string, unk
 
   const { data: message, error: messageError } = await admin
     .from("messages")
-    .select("id, conversation_id, sender_id, body, image_path, created_at, moderation_hidden_at")
+    .select("id, conversation_id, sender_id, body, image_path, created_at")
     .eq("id", messageId)
     .maybeSingle();
   if (messageError) throw messageError;
-  if (!message || message.moderation_hidden_at) return jsonResponse(404, { error: "This message is no longer available to report." });
+  if (!message) return jsonResponse(404, { error: "This message is no longer available to report." });
   if (message.sender_id === userId) {
     return jsonResponse(400, { error: "You can't report your own message." });
   }
@@ -280,133 +270,6 @@ async function submitReport(admin: any, userId: string, body: Record<string, unk
   });
 }
 
-async function listReports(admin: any) {
-  const { data: reports, error } = await admin
-    .from("content_reports")
-    .select("*")
-    .eq("status", "open")
-    .order("ai_flagged", { ascending: false })
-    .order("created_at", { ascending: true })
-    .limit(50);
-  if (error) throw error;
-
-  const ids = [...new Set((reports || []).flatMap((r: any) =>
-    [r.reporter_id, r.reported_user_id].filter((value: unknown) => typeof value === "string")
-  ))];
-  const profilesById = new Map<string, any>();
-  if (ids.length) {
-    const [{ data: identities, error: identityError }, { data: details, error: detailsError }] =
-      await Promise.all([
-        admin.from("profiles").select("id, username").in("id", ids),
-        admin.from("profile_details").select("id, display_name").in("id", ids),
-      ]);
-    if (identityError) throw identityError;
-    if (detailsError) throw detailsError;
-    const detailsById = new Map((details || []).map((item: any) => [item.id, item]));
-    for (const identity of identities || []) {
-      profilesById.set(identity.id, {
-        username: identity.username,
-        display_name: detailsById.get(identity.id)?.display_name || identity.username,
-      });
-    }
-  }
-
-  const hydrated = await Promise.all((reports || []).map(async (report: any) => {
-    let imagePreviewUrl: string | null = null;
-    if (report.message_image_path_snapshot) {
-      const { data } = await admin.storage
-        .from(PHOTO_BUCKET)
-        .createSignedUrl(report.message_image_path_snapshot, 300);
-      imagePreviewUrl = data?.signedUrl || null;
-    }
-    return {
-      ...report,
-      reporter: profilesById.get(report.reporter_id) || null,
-      reported_user: profilesById.get(report.reported_user_id) || null,
-      image_preview_url: imagePreviewUrl,
-    };
-  }));
-
-  return hydrated;
-}
-
-async function resolveReport(admin: any, moderatorId: string, body: Record<string, unknown>) {
-  const reportId = body.report_id;
-  const decision = body.decision;
-  if (typeof reportId !== "string" || !UUID_PATTERN.test(reportId)) {
-    return jsonResponse(400, { error: "This report is invalid." });
-  }
-  if (decision !== "dismiss" && decision !== "remove") {
-    return jsonResponse(400, { error: "Choose a review decision." });
-  }
-
-  const { data: report, error: reportError } = await admin
-    .from("content_reports")
-    .select("id, message_id, conversation_id, reported_user_id, message_image_path_snapshot, status")
-    .eq("id", reportId)
-    .maybeSingle();
-  if (reportError) throw reportError;
-  if (!report || report.status !== "open") {
-    return jsonResponse(404, { error: "This report is no longer awaiting review." });
-  }
-
-  if (decision === "remove") {
-    const { data: message, error: messageError } = await admin
-      .from("messages")
-      .select("id, image_path")
-      .eq("id", report.message_id)
-      .maybeSingle();
-    if (messageError) throw messageError;
-
-    if (message) {
-      const imagePath = message.image_path;
-      const { error: updateError } = await admin
-        .from("messages")
-        .update({
-          body: "This message was removed by a moderator.",
-          image_path: null,
-          image_content_type: null,
-          moderation_hidden_at: new Date().toISOString(),
-        })
-        .eq("id", message.id);
-      if (updateError) throw updateError;
-
-      if (imagePath && isMessagePhotoPath(imagePath, report.conversation_id || "", report.reported_user_id || "")) {
-        const { error: queueError } = await admin
-          .from("message_photo_cleanup")
-          .upsert({ object_path: imagePath }, { onConflict: "object_path", ignoreDuplicates: true });
-        if (queueError) {
-          console.error("Moderated photo cleanup could not be queued", safeError(queueError));
-        } else {
-          const { error: removeError } = await admin.storage.from(PHOTO_BUCKET).remove([imagePath]);
-          if (!removeError) {
-            await admin.from("message_photo_cleanup").delete().eq("object_path", imagePath);
-          } else {
-            console.warn("Moderated photo cleanup remains queued", safeError(removeError));
-          }
-        }
-      }
-    }
-  }
-
-  const { data: updated, error: updateReportError } = await admin
-    .from("content_reports")
-    .update({
-      status: decision === "remove" ? "actioned" : "dismissed",
-      reviewer_id: moderatorId,
-      reviewed_at: new Date().toISOString(),
-      resolution_note: decision === "remove" ? "Message removed after moderator review." : "Report dismissed after moderator review.",
-    })
-    .eq("id", reportId)
-    .eq("status", "open")
-    .select("id")
-    .maybeSingle();
-  if (updateReportError) throw updateReportError;
-  if (!updated) return jsonResponse(409, { error: "This report was already reviewed." });
-
-  return jsonResponse(200, { resolved: true, decision });
-}
-
 Deno.serve(async (request: Request) => {
   if (request.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -440,33 +303,14 @@ Deno.serve(async (request: Request) => {
       return jsonResponse(400, { error: "The request body is invalid." });
     }
 
-    if (body.action === "submit") {
-      stage = "report submission";
-      return await submitReport(admin, userId, body);
+    if (body.action !== "submit") {
+      return jsonResponse(400, { error: "The report action is invalid." });
     }
 
-    if (body.action === "access-check") {
-      stage = "moderator access check";
-      return jsonResponse(200, { is_moderator: await isModerator(admin, userId) });
-    }
-
-    stage = "moderator authorization";
-    if (!(await isModerator(admin, userId))) {
-      return jsonResponse(403, { error: "You don't have access to the moderation queue." });
-    }
-
-    if (body.action === "list") {
-      stage = "moderation queue lookup";
-      return jsonResponse(200, { reports: await listReports(admin) });
-    }
-    if (body.action === "resolve") {
-      stage = "moderation report resolution";
-      return await resolveReport(admin, userId, body);
-    }
-
-    return jsonResponse(400, { error: "The report action is invalid." });
+    stage = "AI report recheck";
+    return await submitReport(admin, userId, body);
   } catch (error) {
     console.error("content-reports failed", { stage, error: safeError(error) });
-    return jsonResponse(500, { error: "The report couldn't be processed. Please try again." });
+    return jsonResponse(500, { error: "Your report couldn't be processed. Please try again." });
   }
 });
