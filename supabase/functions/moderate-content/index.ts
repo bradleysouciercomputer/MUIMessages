@@ -33,8 +33,25 @@ function isJpeg(bytes: Uint8Array): boolean {
   );
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Unexpected moderation error.";
+function errorDetails(error: unknown): Record<string, string> {
+  if (error instanceof Error) {
+    return {
+      name: error.name,
+      message: error.message.slice(0, 300),
+    };
+  }
+  if (error && typeof error === "object") {
+    const item = error as Record<string, unknown>;
+    const details: Record<string, string> = {};
+    for (const key of ["name", "message", "code", "status", "statusCode", "hint"]) {
+      const value = item[key];
+      if (typeof value === "string" || typeof value === "number") {
+        details[key] = String(value).slice(0, 300);
+      }
+    }
+    return Object.keys(details).length ? details : { type: "non_error_object" };
+  }
+  return { type: typeof error, message: String(error).slice(0, 300) };
 }
 
 type ConversationVerification =
@@ -45,7 +62,9 @@ async function verifyConversation(
   userSupabase: any,
   userId: string,
   conversationId: string,
+  markStage: (value: string) => void,
 ): Promise<ConversationVerification> {
+  markStage("conversation lookup");
   const { data: conversation, error: conversationError } = await userSupabase
     .from("conversations")
     .select("id, user_a, user_b")
@@ -58,6 +77,7 @@ async function verifyConversation(
   }
 
   const peerId = conversation.user_a === userId ? conversation.user_b : conversation.user_a;
+  markStage("conversation profile verification");
   const { data: profiles, error: profilesError } = await userSupabase
     .from("profiles")
     .select("id, is_deleted")
@@ -68,6 +88,7 @@ async function verifyConversation(
     return { ok: false, response: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
   }
 
+  markStage("conversation block verification");
   const blockFilter =
     "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
     "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
@@ -79,7 +100,10 @@ async function verifyConversation(
 
   if (blocksError) throw blocksError;
   if (blocks?.length) {
-    return { error: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
+    return {
+      ok: false,
+      response: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }),
+    };
   }
 
   return { ok: true, conversation, peerId };
@@ -233,7 +257,9 @@ async function sendMessage(
   userSupabase: any,
   admin: any,
   userId: string,
+  markStage: (value: string) => void,
 ) {
+  markStage("message validation");
   const conversationId = body.conversation_id;
   const text = typeof body.body === "string" ? body.body.trim() : "";
   const imagePath = body.image_path === null || body.image_path === undefined
@@ -247,10 +273,11 @@ async function sendMessage(
     return jsonResponse(400, { error: "Enter a message or attach a photo." });
   }
 
-  const verified = await verifyConversation(userSupabase, userId, conversationId);
+  const verified = await verifyConversation(userSupabase, userId, conversationId, markStage);
   if (!verified.ok) return verified.response;
 
   if (text) {
+    markStage("OpenAI text moderation");
     const moderation = await moderateWithOmni(text);
     if (moderation.flagged) {
       return jsonResponse(422, {
@@ -262,6 +289,7 @@ async function sendMessage(
   }
 
   if (imagePath !== null) {
+    markStage("message photo reference validation");
     if (typeof imagePath !== "string") {
       return jsonResponse(400, { error: "The photo attachment is invalid." });
     }
@@ -275,6 +303,7 @@ async function sendMessage(
       return jsonResponse(400, { error: "The photo attachment is invalid." });
     }
 
+    markStage("message photo duplicate check");
     const { data: existingMessage, error: existingMessageError } = await admin
       .from("messages")
       .select("id")
@@ -287,6 +316,7 @@ async function sendMessage(
       return jsonResponse(409, { error: "This photo has already been attached to a message." });
     }
 
+    markStage("message photo storage check");
     const parentPath = parts[0] + "/" + parts[1];
     const { data: objects, error: listError } = await admin.storage
       .from(MESSAGE_PHOTO_BUCKET)
@@ -298,6 +328,7 @@ async function sendMessage(
     }
   }
 
+  markStage("database message insert");
   const { data: message, error: insertError } = await admin
     .from("messages")
     .insert({
@@ -319,7 +350,9 @@ async function editMessage(
   userSupabase: any,
   admin: any,
   userId: string,
+  markStage: (value: string) => void,
 ) {
+  markStage("edited message lookup");
   const messageId = body.message_id;
   const text = typeof body.body === "string" ? body.body.trim() : "";
   if (typeof messageId !== "string" || !UUID_PATTERN.test(messageId)) {
@@ -340,9 +373,10 @@ async function editMessage(
     return jsonResponse(404, { error: "This message could not be found." });
   }
 
-  const verified = await verifyConversation(userSupabase, userId, message.conversation_id);
-  if (verified.error) return verified.error;
+  const verified = await verifyConversation(userSupabase, userId, message.conversation_id, markStage);
+  if (!verified.ok) return verified.response;
 
+  markStage("OpenAI edited-message moderation");
   const moderation = await moderateWithOmni(text);
   if (moderation.flagged) {
     return jsonResponse(422, {
@@ -352,6 +386,7 @@ async function editMessage(
     });
   }
 
+  markStage("database message update");
   const { data: updated, error: updateError } = await admin
     .from("messages")
     .update({ body: text })
@@ -403,12 +438,12 @@ Deno.serve(async (request: Request) => {
     }
 
     if (body.action === "send-message") {
-      stage = "message validation and moderation";
-      return await sendMessage(body, userSupabase, admin, userId);
+      const markStage = (value: string) => { stage = value; };
+      return await sendMessage(body, userSupabase, admin, userId, markStage);
     }
     if (body.action === "edit-message") {
-      stage = "message edit validation and moderation";
-      return await editMessage(body, userSupabase, admin, userId);
+      const markStage = (value: string) => { stage = value; };
+      return await editMessage(body, userSupabase, admin, userId, markStage);
     }
 
     return jsonResponse(400, { error: "The moderation action is invalid." });
@@ -418,7 +453,7 @@ Deno.serve(async (request: Request) => {
       return jsonResponse(error.status, { error: error.message, code: "MODERATION_UNAVAILABLE" });
     }
 
-    console.error("moderate-content failed", { stage, error: errorMessage(error) });
+    console.error("moderate-content failed", { stage, error: errorDetails(error) });
     return jsonResponse(500, {
       error: "Your content could not be saved. Please try again.",
       code: "CONTENT_SAVE_FAILED",
