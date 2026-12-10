@@ -1104,139 +1104,7 @@ function ReportMessageDialog({ open, message, onClose }) {
   );
 }
 
-function ModerationQueueDialog({ open, onClose, reports, loading, error, onRefresh, onResolve, busyReportId }) {
-  const [removeTarget, setRemoveTarget] = useState(null);
-
-  async function confirmRemoval() {
-    if (!removeTarget) return;
-    const succeeded = await onResolve(removeTarget, "remove");
-    if (succeeded) setRemoveTarget(null);
-  }
-
-  return (
-    <>
-      <Dialog open={open} onClose={onClose} fullWidth maxWidth="md">
-        <DialogTitle sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-          <FlagOutlinedIcon color="action" />
-          Moderation queue
-        </DialogTitle>
-        <DialogContent dividers>
-          <Stack spacing={2}>
-            <Alert severity="info">
-              AI rechecks use the reporter's reason and notes as context. AI results are advisory; review the original content before deciding.
-            </Alert>
-            {error && <Alert severity="error">{error}</Alert>}
-            {loading ? (
-              <Box sx={{ display: "grid", placeItems: "center", py: 5 }}>
-                <CircularProgress size={28} />
-              </Box>
-            ) : reports.length === 0 ? (
-              <Box sx={{ py: 4, textAlign: "center" }}>
-                <Typography variant="subtitle1">No reports waiting for review</Typography>
-                <Typography variant="body2" color="text.secondary">New reports will appear here.</Typography>
-              </Box>
-            ) : (
-              reports.map((report) => {
-                const reasonLabel = REPORT_REASON_OPTIONS.find((item) => item.value === report.reason)?.label || "Other";
-                const aiCategories = Object.keys(report.ai_categories || {});
-                const aiLabel = {
-                  flagged: "Flagged",
-                  not_flagged: "Not flagged",
-                  partial: "Partially checked",
-                  unavailable: "Unavailable"
-                }[report.ai_recheck_status] || "Unavailable";
-                const dateLabel = report.created_at ? new Date(report.created_at).toLocaleString() : "";
-
-                return (
-                  <Paper key={report.id} variant="outlined" sx={{ p: 2 }}>
-                    <Stack spacing={1.25}>
-                      <Box sx={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 1 }}>
-                        <Box sx={{ minWidth: 0 }}>
-                          <Typography variant="subtitle1">{reasonLabel}</Typography>
-                          <Typography variant="caption" color="text.secondary">
-                            Reported by @{report.reporter?.username || "deleted account"}
-                            {" · "}
-                            About @{report.reported_user?.username || "deleted account"}
-                            {dateLabel ? " · " + dateLabel : ""}
-                          </Typography>
-                        </Box>
-                        <Alert severity={report.ai_flagged ? "warning" : "info"} icon={false} sx={{ py: 0, px: 1, flexShrink: 0 }}>
-                          <Typography variant="caption" fontWeight={600}>AI: {aiLabel}</Typography>
-                        </Alert>
-                      </Box>
-                      <Divider />
-                      <Typography variant="body2" fontWeight={600}>Reported message</Typography>
-                      <Box sx={{ p: 1.5, borderRadius: 1, bgcolor: "action.hover", overflowWrap: "anywhere" }}>
-                        {report.message_body_snapshot ? (
-                          <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{report.message_body_snapshot}</Typography>
-                        ) : (
-                          <Typography variant="body2" color="text.secondary">Photo-only message</Typography>
-                        )}
-                        {report.message_image_path_snapshot && report.image_preview_url && (
-                          <Box
-                            component="img"
-                            src={report.image_preview_url}
-                            alt="Reported message attachment"
-                            sx={{ display: "block", maxWidth: "100%", maxHeight: 240, objectFit: "contain", mt: 1, borderRadius: 1 }}
-                          />
-                        )}
-                        {report.message_image_path_snapshot && !report.image_preview_url && (
-                          <Typography variant="caption" color="text.secondary">The attached photo is no longer available to preview.</Typography>
-                        )}
-                      </Box>
-                      <Typography variant="body2" fontWeight={600}>Reporter's explanation</Typography>
-                      <Typography variant="body2" color={report.details ? "text.primary" : "text.secondary"} sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-                        {report.details || "No additional details provided."}
-                      </Typography>
-                      {aiCategories.length > 0 && (
-                        <Typography variant="caption" color="text.secondary">AI categories: {aiCategories.join(", ")}</Typography>
-                      )}
-                      <Divider />
-                      <Stack direction="row" justifyContent="flex-end" spacing={1} flexWrap="wrap">
-                        <Button onClick={() => onResolve(report, "dismiss")} disabled={busyReportId === report.id}>
-                          Dismiss report
-                        </Button>
-                        <Button color="error" variant="outlined" onClick={() => setRemoveTarget(report)} disabled={busyReportId === report.id}>
-                          Remove message
-                        </Button>
-                      </Stack>
-                    </Stack>
-                  </Paper>
-                );
-              })
-            )}
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={onRefresh} disabled={loading}>Refresh</Button>
-          <Button onClick={onClose}>Close</Button>
-        </DialogActions>
-      </Dialog>
-
-      <Dialog
-        open={Boolean(removeTarget)}
-        onClose={() => { if (busyReportId !== removeTarget?.id) setRemoveTarget(null); }}
-        fullWidth
-        maxWidth="xs"
-      >
-        <DialogTitle>Remove this message?</DialogTitle>
-        <DialogContent>
-          <Typography color="text.secondary">
-            The message will be replaced with a moderation notice for both participants. Any attached photo will be scheduled for cleanup. The report itself will remain saved.
-          </Typography>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setRemoveTarget(null)} disabled={busyReportId === removeTarget?.id}>Cancel</Button>
-          <Button color="error" variant="contained" onClick={confirmRemoval} disabled={!removeTarget || busyReportId === removeTarget?.id}>
-            {busyReportId === removeTarget?.id ? "Removing…" : "Remove message"}
-          </Button>
-        </DialogActions>
-      </Dialog>
-    </>
-  );
-}
-
-function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColorMode }) {
+{ profile, onSignOut, onProfileUpdate, colorMode, onToggleColorMode }) {
   const [conversations, setConversations] = useState([]);
   const [lastMessages, setLastMessages] = useState({});
   const [selectedId, setSelectedId] = useState(null);
@@ -1312,12 +1180,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [messageMenuAnchor, setMessageMenuAnchor] = useState(null);
   const [messageActionTarget, setMessageActionTarget] = useState(null);
   const [reportTarget, setReportTarget] = useState(null);
-  const [isModerator, setIsModerator] = useState(false);
-  const [moderationQueueOpen, setModerationQueueOpen] = useState(false);
-  const [moderationReports, setModerationReports] = useState([]);
-  const [moderationQueueLoading, setModerationQueueLoading] = useState(false);
-  const [moderationQueueError, setModerationQueueError] = useState("");
-  const [moderationBusyReportId, setModerationBusyReportId] = useState("");
   const [editingMessage, setEditingMessage] = useState(null);
   const [editBody, setEditBody] = useState("");
   const [editBusy, setEditBusy] = useState(false);
@@ -1349,21 +1211,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   messagesRef.current = messages;
   draftRef.current = draft;
   typingReadyRef.current = typingReady;
-
-  useEffect(() => {
-    let active = true;
-    supabase.functions.invoke("content-reports", {
-      body: { action: "access-check" }
-    }).then(({ data, error }) => {
-      if (!active) return;
-      setIsModerator(!error && data?.is_moderator === true);
-    }).catch(() => {
-      if (active) setIsModerator(false);
-    });
-    return () => {
-      active = false;
-    };
-  }, [profile.id]);
 
   useEffect(() => {
     const previewUrl = selectedPhoto?.previewUrl;
@@ -1605,7 +1452,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       supabase.from("profile_details").select("id, display_name, bio, avatar_path").in("id", otherIds),
       supabase
         .from("messages")
-        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at, moderation_hidden_at")
+        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
         .in("conversation_id", conversationIds)
         .order("created_at", { ascending: false })
         .limit(500)
@@ -1848,7 +1695,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     Promise.all([
       supabase
         .from("messages")
-        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at, moderation_hidden_at")
+        .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
         .eq("conversation_id", selectedId)
         .order("created_at", { ascending: false })
         .limit(500),
@@ -2660,44 +2507,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   }
 
 
-  async function openModerationQueue() {
-    setSettingsOpen(false);
-    setModerationQueueOpen(true);
-    setModerationQueueLoading(true);
-    setModerationQueueError("");
-    try {
-      const { data, error } = await supabase.functions.invoke("content-reports", {
-        body: { action: "list" }
-      });
-      if (error) throw new Error(await readFunctionErrorMessage(error, "The moderation queue couldn't be loaded."));
-      setModerationReports(data?.reports || []);
-    } catch (loadError) {
-      setModerationQueueError(loadError.message || "The moderation queue couldn't be loaded.");
-    } finally {
-      setModerationQueueLoading(false);
-    }
-  }
-
-  async function resolveModerationReport(report, decision) {
-    if (!report || moderationBusyReportId) return false;
-    setModerationBusyReportId(report.id);
-    setModerationQueueError("");
-    try {
-      const { data, error } = await supabase.functions.invoke("content-reports", {
-        body: { action: "resolve", report_id: report.id, decision }
-      });
-      if (error) throw new Error(await readFunctionErrorMessage(error, "The report couldn't be updated."));
-      if (!data?.resolved) throw new Error("The report couldn't be updated. Please refresh the queue.");
-      setModerationReports((current) => current.filter((item) => item.id !== report.id));
-      return true;
-    } catch (resolveError) {
-      setModerationQueueError(resolveError.message || "The report couldn't be updated.");
-      return false;
-    } finally {
-      setModerationBusyReportId("");
-    }
-  }
-
   return (
     <Box className="app-shell">
       <Box className="app-toolbar">
@@ -2973,24 +2782,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                               overflowWrap: "anywhere"
                             }}
                           >
-                            {message.moderation_hidden_at ? (
-                              <Typography variant="body2" color="text.secondary" sx={{ fontStyle: "italic" }}>
-                                This message was removed after a moderation review.
+                            {message.image_path && (
+                              <MessagePhoto path={message.image_path} onOpen={setPhotoToView} />
+                            )}
+                            {message.body && (
+                              <Typography
+                                variant="body1"
+                                sx={{ whiteSpace: "pre-wrap", mt: message.image_path ? 1 : 0 }}
+                              >
+                                {message.body}
                               </Typography>
-                            ) : (
-                              <>
-                                {message.image_path && (
-                                  <MessagePhoto path={message.image_path} onOpen={setPhotoToView} />
-                                )}
-                                {message.body && (
-                                  <Typography
-                                    variant="body1"
-                                    sx={{ whiteSpace: "pre-wrap", mt: message.image_path ? 1 : 0 }}
-                                  >
-                                    {message.body}
-                                  </Typography>
-                                )}
-                              </>
                             )}
                             <Typography
                               variant="caption"
@@ -3003,18 +2804,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                                 : ""}
                             </Typography>
                           </Paper>
-                          {!message.moderation_hidden_at && (
-                            <Tooltip title={ownMessage ? "Message actions" : "Report message"}>
-                              <IconButton
-                                size="small"
-                                aria-label={ownMessage ? "Message actions" : "Report message"}
-                                onClick={(event) => openMessageMenu(event, message)}
-                                sx={{ mt: 0.25, flexShrink: 0 }}
-                              >
-                                <MoreVertIcon fontSize="small" />
-                              </IconButton>
-                            </Tooltip>
-                          )}
+                          <Tooltip title={ownMessage ? "Message actions" : "Report message"}>
+                            <IconButton
+                              size="small"
+                              aria-label={ownMessage ? "Message actions" : "Report message"}
+                              onClick={(event) => openMessageMenu(event, message)}
+                              sx={{ mt: 0.25, flexShrink: 0 }}
+                            >
+                              <MoreVertIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
                           {ownMessage && (
                             <ProfileAvatar
                               profile={senderProfile}
@@ -3262,17 +3061,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         onClose={() => setReportTarget(null)}
       />
 
-      <ModerationQueueDialog
-        open={moderationQueueOpen}
-        onClose={() => setModerationQueueOpen(false)}
-        reports={moderationReports}
-        loading={moderationQueueLoading}
-        error={moderationQueueError}
-        onRefresh={openModerationQueue}
-        onResolve={resolveModerationReport}
-        busyReportId={moderationBusyReportId}
-      />
-
       <Dialog
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -3283,15 +3071,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         <DialogContent>
           <Stack spacing={1.25} sx={{ pt: 1 }}>
             {settingsError && <Alert severity="warning">{settingsError}</Alert>}
-            {isModerator && (
-              <>
-                <Divider sx={{ my: 1 }} />
-                <Typography variant="subtitle2">Moderation</Typography>
-                <Button variant="outlined" startIcon={<FlagOutlinedIcon />} onClick={openModerationQueue}>
-                  Review reports
-                </Button>
-              </>
-            )}
             <FormControlLabel
               control={
                 <Switch
