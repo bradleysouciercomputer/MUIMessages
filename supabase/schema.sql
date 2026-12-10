@@ -1394,3 +1394,63 @@ update storage.buckets
 set allowed_mime_types = array['image/jpeg']::text[],
     file_size_limit = 5242880
 where id = 'avatars';
+
+ 
+-- User-submitted reports and private AI-assisted moderation review.
+-- All reads/writes are performed by the authenticated content-reports Edge Function.
+alter table public.messages
+  add column if not exists moderation_hidden_at timestamptz;
+
+create table if not exists public.content_moderators (
+  user_id uuid primary key references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+alter table public.content_moderators enable row level security;
+revoke all on public.content_moderators from public, anon, authenticated;
+grant all on public.content_moderators to service_role;
+
+create table if not exists public.content_reports (
+  id uuid primary key default gen_random_uuid(),
+  message_id uuid not null,
+  conversation_id uuid not null,
+  reporter_id uuid references public.profiles(id) on delete set null,
+  reported_user_id uuid references public.profiles(id) on delete set null,
+  reason text not null check (reason in (
+    'hate', 'harassment', 'sexual', 'violence', 'self_harm', 'spam', 'other'
+  )),
+  details text not null default '' check (char_length(details) <= 1000),
+  message_body_snapshot text not null default '',
+  message_image_path_snapshot text,
+  message_created_at timestamptz not null,
+  ai_recheck_status text not null default 'unavailable' check (
+    ai_recheck_status in ('flagged', 'not_flagged', 'partial', 'unavailable')
+  ),
+  ai_flagged boolean not null default false,
+  ai_categories jsonb not null default '{}'::jsonb,
+  ai_response_id text,
+  status text not null default 'open' check (
+    status in ('open', 'dismissed', 'actioned')
+  ),
+  reviewer_id uuid references public.profiles(id) on delete set null,
+  reviewed_at timestamptz,
+  resolution_note text,
+  created_at timestamptz not null default now()
+);
+alter table public.content_reports enable row level security;
+revoke all on public.content_reports from public, anon, authenticated;
+grant all on public.content_reports to service_role;
+
+create unique index if not exists content_reports_reporter_message_uidx
+  on public.content_reports (message_id, reporter_id)
+  where reporter_id is not null;
+create index if not exists content_reports_open_queue_idx
+  on public.content_reports (status, ai_flagged desc, created_at asc);
+create index if not exists content_reports_reporter_created_idx
+  on public.content_reports (reporter_id, created_at desc)
+  where reporter_id is not null;
+
+-- The primary project-owner profile is the initial moderator.
+insert into public.content_moderators (user_id)
+select id from public.profiles
+where username = 'bradley' and is_deleted = false
+on conflict (user_id) do nothing;
