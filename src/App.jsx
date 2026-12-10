@@ -37,7 +37,6 @@ import LogoutIcon from "@mui/icons-material/Logout";
 import MoreVertIcon from "@mui/icons-material/MoreVert";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import DeleteIcon from "@mui/icons-material/Delete";
-import FlagOutlinedIcon from "@mui/icons-material/FlagOutlined";
 import CloseIcon from "@mui/icons-material/Close";
 import SendIcon from "@mui/icons-material/Send";
 import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
@@ -50,16 +49,6 @@ import { supabase } from "./supabase";
 const MESSAGE_PHOTO_BUCKET = "message-photos";
 const MESSAGE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
 const MESSAGE_PHOTO_SOURCE_MAX_BYTES = 16 * 1024 * 1024;
-
-const REPORT_REASON_OPTIONS = [
-  { value: "hate", label: "Hate or hateful content" },
-  { value: "harassment", label: "Harassment or bullying" },
-  { value: "sexual", label: "Sexual content" },
-  { value: "violence", label: "Violence or threats" },
-  { value: "self_harm", label: "Self-harm content" },
-  { value: "spam", label: "Spam or scam" },
-  { value: "other", label: "Other" }
-];
 
 
 function asciiAt(bytes, offset, length) {
@@ -1002,123 +991,6 @@ function DeleteAccountDialog({ open, username, busy, error, onClose, onConfirm }
 }
 
 
-function ReportMessageDialog({ open, message, onClose }) {
-  const [reason, setReason] = useState("hate");
-  const [details, setDetails] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [result, setResult] = useState("");
-  const [resultSeverity, setResultSeverity] = useState("success");
-
-  useEffect(() => {
-    if (!open) return;
-    setReason("hate");
-    setDetails("");
-    setBusy(false);
-    setError("");
-    setResult("");
-    setResultSeverity("success");
-  }, [open, message?.id]);
-
-  async function submit(event) {
-    event.preventDefault();
-    if (!message || busy || result) return;
-    setBusy(true);
-    setError("");
-    try {
-      const { data, error: reportError } = await supabase.functions.invoke("content-reports", {
-        body: { action: "submit", message_id: message.id, reason, details: details.trim() }
-      });
-      if (reportError) {
-        throw new Error(await readFunctionErrorMessage(reportError, "Your report couldn't be submitted. Please try again."));
-      }
-      if (!data?.submitted) throw new Error("Your report couldn't be submitted. Please try again.");
-      if (data.ai_flagged) {
-        if (data.action_taken && data.photo_cleanup_pending) {
-          setResultSeverity("warning");
-          setResult("The AI recheck flagged this content, so the message was removed. Cleanup of its attached photo is still pending.");
-        } else if (data.action_taken) {
-          setResultSeverity("success");
-          setResult("The AI recheck flagged this content, so the message was automatically removed. Your report and the AI result have been saved.");
-        } else {
-          setResultSeverity("error");
-          setResult("The AI recheck flagged this content, but automatic removal failed. Your report and the AI result are saved. Close this dialog and try reporting the message again to retry removal.");
-        }
-      } else {
-        const explanations = {
-          not_flagged: "The AI recheck didn't flag this content. Your report and explanation have been saved with that result.",
-          partial: "The AI couldn't fully recheck the attached photo. Your report and the result for the available content have been saved.",
-          unavailable: "The AI recheck was unavailable. Your report has still been saved."
-        };
-        setResultSeverity(data.ai_status === "not_flagged" ? "success" : "warning");
-        setResult(explanations[data.ai_status] || explanations.unavailable);
-      }
-    } catch (submitError) {
-      setError(submitError.message || "Your report couldn't be submitted. Please try again.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onClose={() => { if (!busy) onClose(); }} fullWidth maxWidth="sm">
-      <Box component="form" onSubmit={submit}>
-        <DialogTitle>Report message</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} sx={{ pt: 1 }}>
-            {result ? (
-              <Alert severity={resultSeverity}>{result}</Alert>
-            ) : (
-              <>
-                <Typography variant="body2" color="text.secondary">
-                  Choose the reason that best describes the problem. Your notes are saved with the report, while AI evaluates the original message and any attached photo. Reports are processed automatically by AI.
-                </Typography>
-                <TextField
-                  select
-                  fullWidth
-                  label="Reason"
-                  value={reason}
-                  onChange={(event) => setReason(event.target.value)}
-                  disabled={busy}
-                >
-                  {REPORT_REASON_OPTIONS.map((option) => (
-                    <MenuItem key={option.value} value={option.value}>{option.label}</MenuItem>
-                  ))}
-                </TextField>
-                <TextField
-                  fullWidth
-                  multiline
-                  minRows={3}
-                  maxRows={7}
-                  label="Additional details (optional)"
-                  placeholder="Explain what the AI should pay attention to..."
-                  value={details}
-                  onChange={(event) => setDetails(event.target.value)}
-                  inputProps={{ maxLength: 1000 }}
-                  helperText={details.length + "/1000"}
-                  disabled={busy}
-                />
-                <Alert severity="info">
-                  If the AI recheck flags the message, it is automatically removed.
-                </Alert>
-              </>
-            )}
-            {error && <Alert severity="error">{error}</Alert>}
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={onClose} disabled={busy}>{result ? "Close" : "Cancel"}</Button>
-          {!result && (
-            <Button type="submit" variant="contained" disabled={busy}>
-              {busy ? "Submitting…" : "Submit report"}
-            </Button>
-          )}
-        </DialogActions>
-      </Box>
-    </Dialog>
-  );
-}
-
 function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColorMode }) {
   const [conversations, setConversations] = useState([]);
   const [lastMessages, setLastMessages] = useState({});
@@ -1194,7 +1066,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [conversationReads, setConversationReads] = useState({});
   const [messageMenuAnchor, setMessageMenuAnchor] = useState(null);
   const [messageActionTarget, setMessageActionTarget] = useState(null);
-  const [reportTarget, setReportTarget] = useState(null);
   const [editingMessage, setEditingMessage] = useState(null);
   const [editBody, setEditBody] = useState("");
   const [editBusy, setEditBusy] = useState(false);
@@ -2819,16 +2690,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                                 : ""}
                             </Typography>
                           </Paper>
-                          <Tooltip title={ownMessage ? "Message actions" : "Report message"}>
-                            <IconButton
-                              size="small"
-                              aria-label={ownMessage ? "Message actions" : "Report message"}
-                              onClick={(event) => openMessageMenu(event, message)}
-                              sx={{ mt: 0.25, flexShrink: 0 }}
-                            >
-                              <MoreVertIcon fontSize="small" />
-                            </IconButton>
-                          </Tooltip>
+                          {ownMessage && (
+                            <Tooltip title="Message actions">
+                              <IconButton
+                                size="small"
+                                aria-label="Message actions"
+                                onClick={(event) => openMessageMenu(event, message)}
+                                sx={{ mt: 0.25, flexShrink: 0 }}
+                              >
+                                <MoreVertIcon fontSize="small" />
+                              </IconButton>
+                            </Tooltip>
+                          )}
                           {ownMessage && (
                             <ProfileAvatar
                               profile={senderProfile}
@@ -3070,12 +2943,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         onStart={startConversation}
       />
 
-      <ReportMessageDialog
-        open={Boolean(reportTarget)}
-        message={reportTarget}
-        onClose={() => setReportTarget(null)}
-      />
-
       <Dialog
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -3201,36 +3068,24 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         open={Boolean(messageMenuAnchor)}
         onClose={closeMessageMenu}
       >
-        {messageActionTarget?.sender_id !== profile.id ? (
+        <>
+          {!conversationUnavailable && (
+            <MenuItem onClick={beginEditingMessage}>
+              <EditOutlinedIcon fontSize="small" sx={{ mr: 1.5 }} />
+              Edit
+            </MenuItem>
+          )}
           <MenuItem
             onClick={() => {
               setMessageMenuAnchor(null);
-              setReportTarget(messageActionTarget);
+              setMessageToDelete(messageActionTarget);
             }}
+            sx={{ color: "error.main" }}
           >
-            <FlagOutlinedIcon fontSize="small" sx={{ mr: 1.5 }} />
-            Report message
+            <DeleteIcon fontSize="small" sx={{ mr: 1.5 }} />
+            Delete
           </MenuItem>
-        ) : (
-          <>
-            {!conversationUnavailable && (
-              <MenuItem onClick={beginEditingMessage}>
-                <EditOutlinedIcon fontSize="small" sx={{ mr: 1.5 }} />
-                Edit
-              </MenuItem>
-            )}
-            <MenuItem
-              onClick={() => {
-                setMessageMenuAnchor(null);
-                setMessageToDelete(messageActionTarget);
-              }}
-              sx={{ color: "error.main" }}
-            >
-              <DeleteIcon fontSize="small" sx={{ mr: 1.5 }} />
-              Delete
-            </MenuItem>
-          </>
-        )}
+        </>
       </Menu>
 
       <Dialog
