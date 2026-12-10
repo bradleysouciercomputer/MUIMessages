@@ -2442,7 +2442,23 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
       {pageError && (
         <Box className="page-alert">
-          <Alert severity="error" onClose={() => setPageError("")}>{pageError}</Alert>
+          <Alert
+            severity="error"
+            action={
+              <Tooltip title="Close">
+                <IconButton
+                  aria-label="Close"
+                  color="inherit"
+                  size="small"
+                  onClick={() => setPageError("")}
+                >
+                  <CloseIcon fontSize="small" />
+                </IconButton>
+              </Tooltip>
+            }
+          >
+            {pageError}
+          </Alert>
         </Box>
       )}
       {pageWarning && (
