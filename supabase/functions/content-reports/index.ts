@@ -48,6 +48,7 @@ function isMessagePhotoPath(path: unknown, conversationId: string, senderId: str
 }
 
 
+async function moderateReportedContent(
   apiKey: string,
   messageBody: string,
   reason: string,
