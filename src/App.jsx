@@ -1032,10 +1032,10 @@ function ReportMessageDialog({ open, message, onClose }) {
       }
       if (!data?.submitted) throw new Error("Your report couldn't be submitted. Please try again.");
       const explanations = {
-        flagged: "The AI recheck flagged this content. Your report has been added to the moderator queue.",
-        not_flagged: "The AI recheck didn't flag this content, but your report and explanation have still been sent to the moderator queue.",
-        partial: "The photo couldn't be fully checked, but your report and available content have been sent to the moderator queue.",
-        unavailable: "The AI recheck was unavailable, but your report was saved for moderator review."
+        flagged: "The AI recheck flagged this content. Your report and the AI result have been saved.",
+        not_flagged: "The AI recheck didn't flag this content. Your report and explanation have been saved with that result.",
+        partial: "The AI couldn't fully recheck the attached photo. Your report and the result for the available content have been saved.",
+        unavailable: "The AI recheck was unavailable. Your report has still been saved."
       };
       setResult(explanations[data.ai_status] || explanations.unavailable);
     } catch (submitError) {
@@ -1056,7 +1056,7 @@ function ReportMessageDialog({ open, message, onClose }) {
             ) : (
               <>
                 <Typography variant="body2" color="text.secondary">
-                  Choose the reason that best describes the problem. Your notes help the AI recheck the original message and any attached photo. Reports are also sent for moderator review.
+                  Choose the reason that best describes the problem. Your notes are included as context when AI rechecks the original message and any attached photo. Reports are processed automatically by AI.
                 </Typography>
                 <TextField
                   select
@@ -1084,7 +1084,7 @@ function ReportMessageDialog({ open, message, onClose }) {
                   disabled={busy}
                 />
                 <Alert severity="info">
-                  Reporting doesn't automatically remove a message. A moderator reviews the report before taking action.
+                  Submitting a report requests another AI check. A report by itself does not change or remove the original message.
                 </Alert>
               </>
             )}
