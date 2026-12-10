@@ -142,11 +142,11 @@ async function submitReport(admin: any, userId: string, body: Record<string, unk
 
   const { data: message, error: messageError } = await admin
     .from("messages")
-    .select("id, conversation_id, sender_id, body, image_path, created_at")
+    .select("id, conversation_id, sender_id, body, image_path, created_at, moderation_hidden_at")
     .eq("id", messageId)
     .maybeSingle();
   if (messageError) throw messageError;
-  if (!message) return jsonResponse(404, { error: "This message is no longer available to report." });
+  if (!message || message.moderation_hidden_at) return jsonResponse(404, { error: "This message is no longer available to report." });
   if (message.sender_id === userId) {
     return jsonResponse(400, { error: "You can't report your own message." });
   }
@@ -342,7 +342,7 @@ async function resolveReport(admin: any, moderatorId: string, body: Record<strin
 
   const { data: report, error: reportError } = await admin
     .from("content_reports")
-    .select("id, message_id, message_image_path_snapshot, status")
+    .select("id, message_id, conversation_id, reported_user_id, message_image_path_snapshot, status")
     .eq("id", reportId)
     .maybeSingle();
   if (reportError) throw reportError;
