@@ -1008,6 +1008,7 @@ function ReportMessageDialog({ open, message, onClose }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
+  const [resultSeverity, setResultSeverity] = useState("success");
 
   useEffect(() => {
     if (!open) return;
@@ -1016,6 +1017,7 @@ function ReportMessageDialog({ open, message, onClose }) {
     setBusy(false);
     setError("");
     setResult("");
+    setResultSeverity("success");
   }, [open, message?.id]);
 
   async function submit(event) {
@@ -1031,13 +1033,26 @@ function ReportMessageDialog({ open, message, onClose }) {
         throw new Error(await readFunctionErrorMessage(reportError, "Your report couldn't be submitted. Please try again."));
       }
       if (!data?.submitted) throw new Error("Your report couldn't be submitted. Please try again.");
-      const explanations = {
-        flagged: "The AI recheck flagged this content. Your report and the AI result have been saved.",
-        not_flagged: "The AI recheck didn't flag this content. Your report and explanation have been saved with that result.",
-        partial: "The AI couldn't fully recheck the attached photo. Your report and the result for the available content have been saved.",
-        unavailable: "The AI recheck was unavailable. Your report has still been saved."
-      };
-      setResult(explanations[data.ai_status] || explanations.unavailable);
+      if (data.ai_flagged) {
+        if (data.action_taken && data.photo_cleanup_pending) {
+          setResultSeverity("warning");
+          setResult("The AI recheck flagged this content, so the message was removed. Cleanup of its attached photo is still pending.");
+        } else if (data.action_taken) {
+          setResultSeverity("success");
+          setResult("The AI recheck flagged this content, so the message was automatically removed. Your report and the AI result have been saved.");
+        } else {
+          setResultSeverity("error");
+          setResult("The AI recheck flagged this content, but automatic removal failed. Your report and the AI result are saved. Close this dialog and try reporting the message again to retry removal.");
+        }
+      } else {
+        const explanations = {
+          not_flagged: "The AI recheck didn't flag this content. Your report and explanation have been saved with that result.",
+          partial: "The AI couldn't fully recheck the attached photo. Your report and the result for the available content have been saved.",
+          unavailable: "The AI recheck was unavailable. Your report has still been saved."
+        };
+        setResultSeverity(data.ai_status === "not_flagged" ? "success" : "warning");
+        setResult(explanations[data.ai_status] || explanations.unavailable);
+      }
     } catch (submitError) {
       setError(submitError.message || "Your report couldn't be submitted. Please try again.");
     } finally {
@@ -1052,11 +1067,11 @@ function ReportMessageDialog({ open, message, onClose }) {
         <DialogContent>
           <Stack spacing={2} sx={{ pt: 1 }}>
             {result ? (
-              <Alert severity="success">{result}</Alert>
+              <Alert severity={resultSeverity}>{result}</Alert>
             ) : (
               <>
                 <Typography variant="body2" color="text.secondary">
-                  Choose the reason that best describes the problem. Your notes are included as context when AI rechecks the original message and any attached photo. Reports are processed automatically by AI.
+                  Choose the reason that best describes the problem. Your notes are saved with the report, while AI evaluates the original message and any attached photo. Reports are processed automatically by AI.
                 </Typography>
                 <TextField
                   select
@@ -1084,7 +1099,7 @@ function ReportMessageDialog({ open, message, onClose }) {
                   disabled={busy}
                 />
                 <Alert severity="info">
-                  Submitting a report requests another AI check. A report by itself does not change or remove the original message.
+                  If the AI recheck flags the message, it is automatically removed.
                 </Alert>
               </>
             )}
