@@ -1104,7 +1104,7 @@ function ReportMessageDialog({ open, message, onClose }) {
   );
 }
 
-{ profile, onSignOut, onProfileUpdate, colorMode, onToggleColorMode }) {
+function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColorMode }) {
   const [conversations, setConversations] = useState([]);
   const [lastMessages, setLastMessages] = useState({});
   const [selectedId, setSelectedId] = useState(null);
