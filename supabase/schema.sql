@@ -2559,3 +2559,7 @@ create policy "Active members can view current member read receipts"
         and p.is_deleted = false
     )
   );
+
+
+-- Remove the legacy duplicate SELECT policy left by the pre-group read-receipt rules.
+drop policy if exists "Active conversation members can view read receipts" on public.conversation_reads;
