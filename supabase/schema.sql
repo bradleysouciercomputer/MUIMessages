@@ -2563,3 +2563,324 @@ create policy "Active members can view current member read receipts"
 
 -- Remove the legacy duplicate SELECT policy left by the pre-group read-receipt rules.
 drop policy if exists "Active conversation members can view read receipts" on public.conversation_reads;
+
+
+-- ============================================================================
+-- Group photos, complete member departure cleanup, and visible consent feedback
+-- ============================================================================
+
+alter table public.conversations add column if not exists photo_path text;
+alter table public.conversations
+  drop constraint if exists conversations_photo_path_type_check;
+alter table public.conversations
+  add constraint conversations_photo_path_type_check
+  check (photo_path is null or conversation_type = 'group');
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('group-photos', 'group-photos', false, 2097152, array['image/jpeg']::text[])
+on conflict (id) do update
+set public = false,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Group members can view group photos" on storage.objects;
+create policy "Group members can view group photos"
+  on storage.objects for select to authenticated
+  using (
+    bucket_id = 'group-photos'
+    and exists (
+      select 1
+      from public.conversations c
+      where c.conversation_type = 'group'
+        and c.id::text = split_part(objects.name, '/', 1)
+        and private.is_conversation_member(c.id)
+    )
+  );
+
+drop policy if exists "Group owners can upload group photos" on storage.objects;
+create policy "Group owners can upload group photos"
+  on storage.objects for insert to authenticated
+  with check (
+    bucket_id = 'group-photos'
+    and array_length(storage.foldername(objects.name), 1) = 2
+    and split_part(objects.name, '/', 2) = (select auth.uid())::text
+    and split_part(objects.name, '/', 3) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.]jpg$'
+    and exists (
+      select 1
+      from public.conversations c
+      join public.conversation_members cm
+        on cm.conversation_id = c.id
+       and cm.user_id = (select auth.uid())
+       and cm.role = 'owner'
+       and cm.left_at is null
+      join public.profiles p
+        on p.id = cm.user_id
+       and p.is_deleted = false
+      where c.conversation_type = 'group'
+        and c.id::text = split_part(objects.name, '/', 1)
+    )
+  );
+
+drop policy if exists "Group owners can delete group photos" on storage.objects;
+create policy "Group owners can delete group photos"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'group-photos'
+    and exists (
+      select 1
+      from public.conversations c
+      join public.conversation_members cm
+        on cm.conversation_id = c.id
+       and cm.user_id = (select auth.uid())
+       and cm.role = 'owner'
+       and cm.left_at is null
+      where c.conversation_type = 'group'
+        and c.id::text = split_part(objects.name, '/', 1)
+    )
+  );
+
+-- Service-role actions remove the corresponding read receipt when a member exits.
+grant select, delete on table public.conversation_reads to service_role;
+
+delete from public.conversation_reads r
+using public.conversation_members cm
+join public.conversations c on c.id = cm.conversation_id
+where c.conversation_type = 'group'
+  and cm.left_at is not null
+  and r.conversation_id = cm.conversation_id
+  and r.user_id = cm.user_id;
+
+delete from public.conversation_members cm
+using public.conversations c
+where c.id = cm.conversation_id
+  and c.conversation_type = 'group'
+  and cm.left_at is not null;
+
+create or replace function public.remove_group_member(
+  p_conversation_id uuid,
+  p_actor_id uuid,
+  p_target_id uuid
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_actor_role text;
+  v_target_role text;
+begin
+  select * into v_group
+  from public.conversations c
+  where c.id = p_conversation_id
+  for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+
+  select cm.role into v_actor_role
+  from public.conversation_members cm
+  where cm.conversation_id = p_conversation_id and cm.user_id = p_actor_id and cm.left_at is null;
+  select cm.role into v_target_role
+  from public.conversation_members cm
+  where cm.conversation_id = p_conversation_id and cm.user_id = p_target_id and cm.left_at is null;
+
+  if v_target_role is null then raise exception 'That person is not an active group member.'; end if;
+  if p_actor_id = p_target_id then raise exception 'Use Leave group to remove yourself.'; end if;
+  if v_target_role = 'owner' then raise exception 'The group owner cannot be removed.'; end if;
+  if v_actor_role = 'admin' and v_target_role <> 'member' then raise exception 'Admins can only remove regular members.'; end if;
+  if v_actor_role not in ('owner', 'admin') or v_actor_role is null then
+    raise exception 'Only group owners and admins can remove members.';
+  end if;
+
+  delete from public.conversation_reads
+  where conversation_id = p_conversation_id and user_id = p_target_id;
+  delete from public.conversation_members
+  where conversation_id = p_conversation_id and user_id = p_target_id;
+
+  update public.conversations
+  set moderation_mode = 'protected',
+      unrestricted_requested_by = null,
+      unrestricted_requested_at = null
+  where id = p_conversation_id;
+  delete from public.conversation_moderation_consents
+  where conversation_id = p_conversation_id;
+end;
+$function$;
+
+create or replace function public.leave_group(
+  p_conversation_id uuid,
+  p_user_id uuid
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_role text;
+  v_new_owner uuid;
+begin
+  select * into v_group
+  from public.conversations c
+  where c.id = p_conversation_id
+  for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+
+  select cm.role into v_role
+  from public.conversation_members cm
+  where cm.conversation_id = p_conversation_id
+    and cm.user_id = p_user_id
+    and cm.left_at is null;
+  if v_role is null then raise exception 'You are no longer a member of this group.'; end if;
+
+  if v_role = 'owner' then
+    select cm.user_id into v_new_owner
+    from public.conversation_members cm
+    join public.profiles p on p.id = cm.user_id and p.is_deleted = false
+    where cm.conversation_id = p_conversation_id
+      and cm.left_at is null
+      and cm.user_id <> p_user_id
+    order by cm.joined_at, cm.user_id
+    limit 1;
+
+    if v_new_owner is null then
+      delete from public.conversations where id = p_conversation_id;
+      return;
+    end if;
+
+    update public.conversation_members
+    set role = 'owner'
+    where conversation_id = p_conversation_id and user_id = v_new_owner and left_at is null;
+    update public.conversations
+    set created_by = v_new_owner
+    where id = p_conversation_id;
+  end if;
+
+  delete from public.conversation_reads
+  where conversation_id = p_conversation_id and user_id = p_user_id;
+  delete from public.conversation_members
+  where conversation_id = p_conversation_id and user_id = p_user_id;
+
+  update public.conversations
+  set moderation_mode = 'protected',
+      unrestricted_requested_by = null,
+      unrestricted_requested_at = null
+  where id = p_conversation_id;
+  delete from public.conversation_moderation_consents
+  where conversation_id = p_conversation_id;
+end;
+$function$;
+
+create or replace function public.update_group_photo(
+  p_conversation_id uuid,
+  p_actor_id uuid,
+  p_photo_path text
+)
+returns text
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_role text;
+  v_old_path text;
+begin
+  select * into v_group
+  from public.conversations c
+  where c.id = p_conversation_id
+  for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+
+  select cm.role into v_role
+  from public.conversation_members cm
+  where cm.conversation_id = p_conversation_id
+    and cm.user_id = p_actor_id
+    and cm.left_at is null;
+  if v_role <> 'owner' or v_role is null then
+    raise exception 'Only the group owner can change the group photo.';
+  end if;
+
+  if p_photo_path is not null and p_photo_path !~ (
+    '^' || p_conversation_id::text || '/' || p_actor_id::text ||
+    '/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.]jpg$'
+  ) then
+    raise exception 'The group photo path is invalid.';
+  end if;
+
+  v_old_path := v_group.photo_path;
+  update public.conversations set photo_path = p_photo_path where id = p_conversation_id;
+  return v_old_path;
+end;
+$function$;
+
+revoke all on function public.remove_group_member(uuid, uuid, uuid) from public, anon, authenticated;
+revoke all on function public.leave_group(uuid, uuid) from public, anon, authenticated;
+revoke all on function public.update_group_photo(uuid, uuid, text) from public, anon, authenticated;
+grant execute on function public.remove_group_member(uuid, uuid, uuid) to service_role;
+grant execute on function public.leave_group(uuid, uuid) to service_role;
+grant execute on function public.update_group_photo(uuid, uuid, text) to service_role;
+
+create or replace function private.handle_deleted_profile_group_memberships()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $function$
+declare
+  v_member record;
+  v_new_owner uuid;
+begin
+  if new.is_deleted = true and old.is_deleted = false then
+    for v_member in
+      select c.id as conversation_id, cm.role
+      from public.conversation_members cm
+      join public.conversations c on c.id = cm.conversation_id
+      where cm.user_id = new.id
+        and cm.left_at is null
+        and c.conversation_type = 'group'
+    loop
+      if v_member.role = 'owner' then
+        select cm.user_id into v_new_owner
+        from public.conversation_members cm
+        join public.profiles p on p.id = cm.user_id and p.is_deleted = false
+        where cm.conversation_id = v_member.conversation_id
+          and cm.left_at is null
+          and cm.user_id <> new.id
+        order by cm.joined_at, cm.user_id
+        limit 1;
+
+        if v_new_owner is null then
+          delete from public.conversations where id = v_member.conversation_id;
+          continue;
+        end if;
+
+        update public.conversation_members set role = 'owner'
+        where conversation_id = v_member.conversation_id
+          and user_id = v_new_owner and left_at is null;
+        update public.conversations set created_by = v_new_owner
+        where id = v_member.conversation_id;
+      end if;
+
+      delete from public.conversation_members
+      where conversation_id = v_member.conversation_id and user_id = new.id;
+
+      update public.conversations
+      set moderation_mode = 'protected',
+          unrestricted_requested_by = null,
+          unrestricted_requested_at = null
+      where id = v_member.conversation_id;
+      delete from public.conversation_moderation_consents
+      where conversation_id = v_member.conversation_id;
+    end loop;
+  end if;
+  return new;
+end;
+$function$;
+
+revoke all on function private.handle_deleted_profile_group_memberships() from public, anon, authenticated;
+drop trigger if exists handle_deleted_profile_group_memberships on public.profiles;
+create trigger handle_deleted_profile_group_memberships
+  after update of is_deleted on public.profiles
+  for each row execute function private.handle_deleted_profile_group_memberships();
