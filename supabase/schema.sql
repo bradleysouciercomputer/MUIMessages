@@ -40,8 +40,20 @@ create table public.conversations (
   user_a uuid not null references public.profiles (id) on delete cascade,
   user_b uuid not null references public.profiles (id) on delete cascade,
   created_at timestamptz not null default now(),
+  moderation_mode text not null default 'protected',
+  unrestricted_requested_by uuid,
+  unrestricted_requested_at timestamptz,
   constraint conversations_distinct_users check (user_a < user_b),
-  constraint conversations_unique_pair unique (user_a, user_b)
+  constraint conversations_unique_pair unique (user_a, user_b),
+  constraint conversations_moderation_mode_check check (moderation_mode in ('protected', 'unrestricted')),
+  constraint conversations_unrestricted_request_check check (
+    (unrestricted_requested_by is null and unrestricted_requested_at is null)
+    or (
+      unrestricted_requested_by in (user_a, user_b)
+      and unrestricted_requested_at is not null
+      and moderation_mode = 'protected'
+    )
+  )
 );
 
 create table public.messages (
@@ -71,9 +83,28 @@ create policy "Conversation members can view their conversations"
   on public.conversations for select to authenticated
   using ((select auth.uid()) = user_a or (select auth.uid()) = user_b);
 
-create policy "Users can start conversations they belong to"
+create policy "Users can start protected conversations they belong to"
   on public.conversations for insert to authenticated
-  with check ((select auth.uid()) = user_a or (select auth.uid()) = user_b);
+  with check (
+    ((select auth.uid()) = user_a or (select auth.uid()) = user_b)
+    and exists (
+      select 1 from public.profiles a
+      where a.id = conversations.user_a and a.is_deleted = false
+    )
+    and exists (
+      select 1 from public.profiles b
+      where b.id = conversations.user_b and b.is_deleted = false
+    )
+    and not exists (
+      select 1 from public.user_blocks blocked
+      where
+        (blocked.blocker_id = conversations.user_a and blocked.blocked_id = conversations.user_b)
+        or (blocked.blocker_id = conversations.user_b and blocked.blocked_id = conversations.user_a)
+    )
+    and moderation_mode = 'protected'
+    and unrestricted_requested_by is null
+    and unrestricted_requested_at is null
+  );
 
 create policy "Conversation members can view messages"
   on public.messages for select to authenticated
