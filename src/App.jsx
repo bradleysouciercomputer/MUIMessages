@@ -49,6 +49,7 @@ import { supabase } from "./supabase";
 
 
 const MESSAGE_PHOTO_BUCKET = "message-photos";
+const GROUP_PHOTO_BUCKET = "group-photos";
 const MESSAGE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
 const MESSAGE_PHOTO_SOURCE_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -163,6 +164,70 @@ async function prepareMessagePhoto(file) {
       throw new Error("The processed photo must be 10 MB or smaller.");
     }
     return new File([jpegBlob], "photo.jpg", { type: "image/jpeg", lastModified: Date.now() });
+  } finally {
+    if (bitmap) bitmap.close();
+  }
+}
+
+
+async function prepareGroupPhoto(file) {
+  if (!(file instanceof File)) throw new Error("Choose a group photo.");
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+    throw new Error("Choose a JPG, PNG, or WebP image.");
+  }
+  if (file.size <= 0 || file.size > MESSAGE_PHOTO_SOURCE_MAX_BYTES) {
+    throw new Error("Choose an image that is 16 MB or smaller.");
+  }
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const detectedMime = detectPhotoMime(bytes);
+  if (!detectedMime || detectedMime !== file.type) {
+    throw new Error("This file does not match a supported image format.");
+  }
+  if (detectedMime === "image/png" && hasPngAnimationChunk(bytes)) {
+    throw new Error("Animated images are not accepted. Choose a still photo.");
+  }
+  if (detectedMime === "image/webp" && hasWebpAnimation(bytes)) {
+    throw new Error("Animated images are not accepted. Choose a still photo.");
+  }
+  if (typeof createImageBitmap !== "function") {
+    throw new Error("This browser cannot securely process images. Try a newer browser.");
+  }
+
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+    if (
+      !bitmap.width || !bitmap.height ||
+      bitmap.width > 12000 || bitmap.height > 12000 ||
+      bitmap.width * bitmap.height > 40000000
+    ) {
+      throw new Error("This image is too large to process. Use an image under 40 megapixels.");
+    }
+
+    const side = Math.min(bitmap.width, bitmap.height);
+    const sourceX = Math.floor((bitmap.width - side) / 2);
+    const sourceY = Math.floor((bitmap.height - side) / 2);
+    const canvas = document.createElement("canvas");
+    canvas.width = 512;
+    canvas.height = 512;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("This image couldn't be processed.");
+
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, 512, 512);
+    context.drawImage(bitmap, sourceX, sourceY, side, side, 0, 0, 512, 512);
+
+    const jpegBlob = await new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("This image couldn't be converted."));
+      }, "image/jpeg", 0.86);
+    });
+    if (jpegBlob.size <= 0 || jpegBlob.size > 2 * 1024 * 1024) {
+      throw new Error("The processed group photo must be 2 MB or smaller.");
+    }
+    return new File([jpegBlob], "group-photo.jpg", { type: "image/jpeg", lastModified: Date.now() });
   } finally {
     if (bitmap) bitmap.close();
   }
@@ -318,6 +383,41 @@ function PresenceAvatar({ profile, online = false, sx, avatarUrl }) {
     >
       <ProfileAvatar profile={profile} sx={sx} avatarUrl={avatarUrl} />
     </Badge>
+  );
+}
+
+
+function GroupPhotoAvatar({ photoPath, size = 40 }) {
+  const [imageUrl, setImageUrl] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl = null;
+    setImageUrl("");
+
+    if (!photoPath) return () => { active = false; };
+
+    supabase.storage.from(GROUP_PHOTO_BUCKET).download(photoPath)
+      .then(({ data, error }) => {
+        if (error || !data) throw error || new Error("Group photo unavailable.");
+        objectUrl = URL.createObjectURL(data);
+        if (active) setImageUrl(objectUrl);
+        else URL.revokeObjectURL(objectUrl);
+      })
+      .catch(() => {
+        if (active) setImageUrl("");
+      });
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [photoPath]);
+
+  return (
+    <Avatar src={imageUrl || undefined} sx={{ width: size, height: size }}>
+      <GroupOutlinedIcon />
+    </Avatar>
   );
 }
 
@@ -1144,7 +1244,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [newGroupOpen, setNewGroupOpen] = useState(false);
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
   const [groupActionBusy, setGroupActionBusy] = useState(false);
+  const [groupPhotoBusy, setGroupPhotoBusy] = useState(false);
   const [groupDialogError, setGroupDialogError] = useState("");
+  const [groupDialogWarning, setGroupDialogWarning] = useState("");
+  const groupPhotoInputRef = useRef(null);
   const [groupUsername, setGroupUsername] = useState("");
   const [groupTitleDraft, setGroupTitleDraft] = useState("");
   const [typingUserIds, setTypingUserIds] = useState([]);
@@ -1221,6 +1324,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [moderationDialogOpen, setModerationDialogOpen] = useState(false);
   const [moderationBusy, setModerationBusy] = useState(false);
   const [moderationError, setModerationError] = useState("");
+  const [moderationSuccess, setModerationSuccess] = useState("");
   const [profileDialogProfile, setProfileDialogProfile] = useState(null);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
   const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
@@ -1340,6 +1444,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   useEffect(() => {
     setGroupTitleDraft(selectedConversation?.title || "");
     setGroupDialogError("");
+    setGroupDialogWarning("");
     setGroupUsername("");
   }, [selectedId, selectedConversation?.title]);
   const presenceConversationKey = useMemo(() => {
@@ -1489,7 +1594,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     const { data: rows, error: conversationError } = await supabase
       .from("conversations")
-      .select("id, user_a, user_b, conversation_type, title, created_by, created_at, moderation_mode, unrestricted_requested_by, unrestricted_requested_at")
+      .select("id, user_a, user_b, conversation_type, title, created_by, created_at, moderation_mode, unrestricted_requested_by, unrestricted_requested_at, photo_path")
       .in("id", conversationIds)
       .order("created_at", { ascending: false });
     if (conversationError) throw conversationError;
@@ -2342,6 +2447,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     if (!selectedConversation || !isGroupConversation || groupActionBusy) return false;
     setGroupActionBusy(true);
     setGroupDialogError("");
+    setGroupDialogWarning("");
     try {
       const { data, error } = await supabase.functions.invoke("manage-groups", {
         body: { action, conversation_id: selectedConversation.id, ...extra }
@@ -2355,7 +2461,12 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           item.id === data.conversation.id ? { ...item, ...data.conversation } : item
         ));
       }
-      await refreshConversations();
+      if (typeof data?.cleanupWarning === "string") setGroupDialogWarning(data.cleanupWarning);
+      try {
+        await refreshConversations();
+      } catch (refreshError) {
+        setPageError(refreshError.message || "The group was updated, but the conversation list could not refresh.");
+      }
       return true;
     } catch (error) {
       setGroupDialogError(error.message || "The group action couldn't be completed.");
@@ -2395,6 +2506,59 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       return;
     }
     await performGroupAction("rename", { title: cleanTitle });
+  }
+
+
+  async function handleGroupPhotoSelection(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    const target = selectedConversation;
+    if (!file || !target || target.conversation_type !== "group") return;
+    if (myGroupMembership?.role !== "owner") {
+      setGroupDialogError("Only the group owner can change the group photo.");
+      return;
+    }
+
+    setGroupPhotoBusy(true);
+    setGroupDialogError("");
+    setGroupDialogWarning("");
+    let uploadedPath = null;
+    let photoSaved = false;
+    try {
+      const preparedPhoto = await prepareGroupPhoto(file);
+      if (selectedIdRef.current !== target.id) {
+        throw new Error("The selected group changed. Please choose the photo again.");
+      }
+
+      const filename = crypto.randomUUID() + ".jpg";
+      uploadedPath = target.id + "/" + profile.id + "/" + filename;
+      const { error: uploadError } = await supabase.storage
+        .from(GROUP_PHOTO_BUCKET)
+        .upload(uploadedPath, preparedPhoto, {
+          contentType: "image/jpeg",
+          cacheControl: "3600",
+          upsert: false
+        });
+      if (uploadError) throw uploadError;
+
+      const saved = await performGroupAction("set-photo", { photo_path: uploadedPath });
+      if (!saved) throw new Error("The group photo couldn't be saved. Please try again.");
+      photoSaved = true;
+    } catch (error) {
+      if (uploadedPath && !photoSaved) {
+        const { error: cleanupError } = await supabase.storage
+          .from(GROUP_PHOTO_BUCKET)
+          .remove([uploadedPath]);
+        if (cleanupError) console.warn("Could not clean up an unused group photo:", cleanupError.message);
+      }
+      setGroupDialogError(error.message || "The group photo couldn't be uploaded.");
+    } finally {
+      setGroupPhotoBusy(false);
+    }
+  }
+
+  async function removeGroupPhoto() {
+    await performGroupAction("set-photo", { photo_path: null });
   }
 
   async function handlePhotoSelection(event) {
@@ -2565,6 +2729,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
     setModerationBusy(true);
     setModerationError("");
+    setModerationSuccess("");
     try {
       const { data, error } = await supabase.functions.invoke("conversation-moderation", {
         body: {
@@ -2590,6 +2755,32 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           ? { ...item, ...data.conversation }
           : item
       )));
+
+      if (action === "accept-unrestricted" && isGroupConversation) {
+        const accepted = Number(data.accepted_count || 0);
+        const required = Number(data.required_count || 0);
+        if (data.conversation.moderation_mode === "unrestricted") {
+          setModerationSuccess("Everyone agreed. AI moderation is now off for this group.");
+        } else {
+          const remaining = Math.max(0, required - accepted);
+          setModerationSuccess(
+            "Your agreement was saved. " + accepted + " of " + required +
+            " members have agreed. Waiting for " + remaining +
+            (remaining === 1 ? " more member." : " more members.") +
+            " The group remains Protected."
+          );
+        }
+      } else if (action === "accept-unrestricted") {
+        setModerationSuccess("Your agreement was saved. This conversation is now Unrestricted.");
+      } else if (action === "request-unrestricted") {
+        setModerationSuccess("Your request was sent. AI moderation stays on until everyone agrees.");
+      } else if (action === "decline-unrestricted") {
+        setModerationSuccess("The request was declined. This conversation remains Protected.");
+      } else if (action === "cancel-unrestricted") {
+        setModerationSuccess("Your request was cancelled. This conversation remains Protected.");
+      } else if (action === "set-protected") {
+        setModerationSuccess("AI moderation is back on for this conversation.");
+      }
     } catch (error) {
       setModerationError(error.message || "The chat moderation setting couldn't be updated.");
     } finally {
@@ -2889,7 +3080,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     >
                       <ListItemAvatar sx={{ minWidth: 48 }}>
                         {isGroup ? (
-                          <Avatar><GroupOutlinedIcon /></Avatar>
+                          <GroupPhotoAvatar photoPath={conversation.photo_path} size={40} />
                         ) : (
                           <PresenceAvatar
                             profile={peer}
@@ -2952,7 +3143,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     size="small"
                   >
                     {isGroupConversation
-                      ? <Avatar sx={{ width: 36, height: 36 }}><GroupOutlinedIcon /></Avatar>
+                      ? <GroupPhotoAvatar photoPath={selectedConversation.photo_path} size={36} />
                       : <PresenceAvatar
                           profile={selectedPeer}
                           online={Boolean(selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id])}
@@ -3419,6 +3610,48 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         <DialogContent>
           <Stack spacing={2} sx={{ pt: 1 }}>
             {groupDialogError && <Alert severity="error">{groupDialogError}</Alert>}
+            {groupDialogWarning && <Alert severity="warning">{groupDialogWarning}</Alert>}
+            <Stack direction="row" spacing={2} alignItems="center">
+              <GroupPhotoAvatar photoPath={selectedConversation.photo_path} size={80} />
+              <Stack spacing={0.75} sx={{ minWidth: 0 }}>
+                <Typography variant="subtitle2">Group photo</Typography>
+                {myGroupMembership?.role === "owner" ? (
+                  <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      startIcon={<AddPhotoAlternateOutlinedIcon />}
+                      onClick={() => groupPhotoInputRef.current?.click()}
+                      disabled={groupActionBusy || groupPhotoBusy}
+                    >
+                      {groupPhotoBusy ? "Uploading…" : selectedConversation.photo_path ? "Change photo" : "Add photo"}
+                    </Button>
+                    {selectedConversation.photo_path && (
+                      <Button
+                        size="small"
+                        color="error"
+                        onClick={removeGroupPhoto}
+                        disabled={groupActionBusy || groupPhotoBusy}
+                      >
+                        Remove photo
+                      </Button>
+                    )}
+                    <input
+                      ref={groupPhotoInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      hidden
+                      onChange={handleGroupPhotoSelection}
+                    />
+                  </Stack>
+                ) : (
+                  <Typography variant="caption" color="text.secondary">
+                    Only the group owner can change this photo.
+                  </Typography>
+                )}
+              </Stack>
+            </Stack>
+            <Divider />
             {canManageGroup && (
               <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "flex-start" }}>
                 <TextField
@@ -3628,6 +3861,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           onClick={() => {
             setBlockMenuAnchor(null);
             setModerationError("");
+            setModerationSuccess("");
             setModerationDialogOpen(true);
           }}
         >
@@ -3696,6 +3930,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         <DialogContent>
           <Stack spacing={1.5} sx={{ pt: 1 }}>
             {moderationError && <Alert severity="error">{moderationError}</Alert>}
+            {moderationSuccess && <Alert severity="success">{moderationSuccess}</Alert>}
             {selectedConversation?.moderation_mode === "unrestricted" ? (
               <>
                 <Alert severity="warning">
