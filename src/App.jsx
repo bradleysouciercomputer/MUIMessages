@@ -1076,6 +1076,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [blockMenuAnchor, setBlockMenuAnchor] = useState(null);
   const [blockDialogTarget, setBlockDialogTarget] = useState(null);
   const [blockBusy, setBlockBusy] = useState(false);
+  const [moderationDialogOpen, setModerationDialogOpen] = useState(false);
+  const [moderationBusy, setModerationBusy] = useState(false);
+  const [moderationError, setModerationError] = useState("");
   const [profileDialogProfile, setProfileDialogProfile] = useState(null);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
   const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
@@ -1317,7 +1320,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setPageError("");
     const { data: rows, error: conversationError } = await supabase
       .from("conversations")
-      .select("id, user_a, user_b, created_at")
+      .select("id, user_a, user_b, created_at, moderation_mode, unrestricted_requested_by, unrestricted_requested_at")
       .or("user_a.eq." + profile.id + ",user_b.eq." + profile.id)
       .order("created_at", { ascending: false });
 
@@ -1863,6 +1866,29 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             });
         }
       )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "conversations",
+          filter: "id=eq." + selectedId
+        },
+        (payload) => {
+          if (!active || !payload?.new?.id) return;
+          const updated = payload.new;
+          setConversations((current) => current.map((item) => (
+            item.id === updated.id
+              ? {
+                  ...item,
+                  moderation_mode: updated.moderation_mode,
+                  unrestricted_requested_by: updated.unrestricted_requested_by,
+                  unrestricted_requested_at: updated.unrestricted_requested_at,
+                }
+              : item
+          )));
+        }
+      )
       .subscribe(async (status) => {
         if (!active) return;
         if (status === "SUBSCRIBED") {
@@ -2236,6 +2262,43 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setBlockBusy(false);
   }
 
+  async function updateConversationModeration(action) {
+    if (!selectedConversation || moderationBusy) return;
+
+    setModerationBusy(true);
+    setModerationError("");
+    try {
+      const { data, error } = await supabase.functions.invoke("conversation-moderation", {
+        body: {
+          action,
+          conversation_id: selectedConversation.id,
+        },
+      });
+
+      if (error) {
+        setModerationError(await readFunctionErrorMessage(
+          error,
+          "The chat moderation setting couldn't be updated. Please try again."
+        ));
+        return;
+      }
+      if (!data?.conversation?.id) {
+        setModerationError("The chat moderation setting couldn't be updated. Please refresh and try again.");
+        return;
+      }
+
+      setConversations((current) => current.map((item) => (
+        item.id === data.conversation.id
+          ? { ...item, ...data.conversation }
+          : item
+      )));
+    } catch (error) {
+      setModerationError(error.message || "The chat moderation setting couldn't be updated.");
+    } finally {
+      setModerationBusy(false);
+    }
+  }
+
   function openMessageMenu(event, message) {
     setMessageActionTarget(message);
     setMessageMenuAnchor(event.currentTarget);
@@ -2585,6 +2648,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                           : selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id]
                             ? "Online"
                             : "@" + (selectedConversation.peer?.username || "unknown")}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
+                    {selectedConversation.moderation_mode === "unrestricted"
+                      ? "Unrestricted chat"
+                      : selectedConversation.unrestricted_requested_by
+                        ? "Protected chat · request pending"
+                        : "Protected chat"}
                   </Typography>
                 </Box>
                 <Tooltip title="Conversation options">
@@ -3017,6 +3087,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         open={Boolean(blockMenuAnchor)}
         onClose={() => setBlockMenuAnchor(null)}
       >
+        <MenuItem
+          onClick={() => {
+            setBlockMenuAnchor(null);
+            setModerationError("");
+            setModerationDialogOpen(true);
+          }}
+        >
+          Chat moderation
+        </MenuItem>
+        <Divider />
         {blockedByMe ? (
           <MenuItem onClick={() => requestBlockAction("unblock")}>
             Unblock @{selectedConversation?.peer?.username || "user"}
@@ -3060,6 +3140,92 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               ? "Please wait…"
               : blockDialogTarget?.action === "block" ? "Block" : "Unblock"}
           </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={moderationDialogOpen}
+        onClose={() => {
+          if (!moderationBusy) setModerationDialogOpen(false);
+        }}
+        fullWidth
+        maxWidth="xs"
+      >
+        <DialogTitle>Chat moderation</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.5} sx={{ pt: 1 }}>
+            {moderationError && <Alert severity="error">{moderationError}</Alert>}
+            {selectedConversation?.moderation_mode === "unrestricted" ? (
+              <>
+                <Alert severity="warning">
+                  AI moderation is off for messages, edits, and photos in this conversation. Either participant can turn it back on at any time.
+                </Alert>
+                <Button
+                  variant="contained"
+                  onClick={() => updateConversationModeration("set-protected")}
+                  disabled={moderationBusy}
+                >
+                  {moderationBusy ? "Please wait…" : "Turn AI moderation back on"}
+                </Button>
+              </>
+            ) : selectedConversation?.unrestricted_requested_by === profile.id ? (
+              <>
+                <Alert severity="info">
+                  Your request to turn off AI moderation is waiting for @{selectedPeer?.username || "the other participant"} to approve it. The chat remains Protected until they agree.
+                </Alert>
+                <Button
+                  variant="outlined"
+                  onClick={() => updateConversationModeration("cancel-unrestricted")}
+                  disabled={moderationBusy}
+                >
+                  {moderationBusy ? "Please wait…" : "Cancel request"}
+                </Button>
+              </>
+            ) : selectedConversation?.unrestricted_requested_by ? (
+              <>
+                <Alert severity="warning">
+                  @{selectedPeer?.username || "The other participant"} requested to turn off AI moderation. The chat stays Protected unless you accept.
+                </Alert>
+                <Button
+                  variant="contained"
+                  onClick={() => updateConversationModeration("accept-unrestricted")}
+                  disabled={moderationBusy || conversationUnavailable}
+                >
+                  {moderationBusy ? "Please wait…" : "Accept and turn off moderation"}
+                </Button>
+                <Button
+                  onClick={() => updateConversationModeration("decline-unrestricted")}
+                  disabled={moderationBusy}
+                >
+                  Decline request
+                </Button>
+              </>
+            ) : (
+              <>
+                <Alert severity="info">
+                  AI moderation is on. Messages, edits, and photos are checked before they are sent. Protected mode is the default for every conversation.
+                </Alert>
+                <Typography variant="body2" color="text.secondary">
+                  Both participants must agree before AI moderation can be turned off. The other person will receive a request, and the conversation will stay Protected until they accept.
+                </Typography>
+                <Button
+                  variant="outlined"
+                  onClick={() => updateConversationModeration("request-unrestricted")}
+                  disabled={moderationBusy || conversationUnavailable}
+                >
+                  {moderationBusy ? "Please wait…" : "Request unrestricted chat"}
+                </Button>
+                {conversationUnavailable && (
+                  <Typography variant="caption" color="text.secondary">
+                    Unrestricted mode can't be requested while messaging is unavailable in this conversation.
+                  </Typography>
+                )}
+              </>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setModerationDialogOpen(false)} disabled={moderationBusy}>Close</Button>
         </DialogActions>
       </Dialog>
 
