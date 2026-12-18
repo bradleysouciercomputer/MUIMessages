@@ -1573,3 +1573,8 @@ revoke all on function public.insert_message_with_moderation_mode(uuid, uuid, te
 revoke all on function public.update_message_with_moderation_mode(uuid, uuid, text, text) from public, anon, authenticated;
 grant execute on function public.insert_message_with_moderation_mode(uuid, uuid, text, text, text, text) to service_role;
 grant execute on function public.update_message_with_moderation_mode(uuid, uuid, text, text) to service_role;
+
+
+-- Only the authenticated Edge Function's server-role client may change
+-- conversation moderation preferences. Browser roles remain read-only.
+grant update on table public.conversations to service_role;
