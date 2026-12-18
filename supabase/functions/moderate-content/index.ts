@@ -55,7 +55,7 @@ function errorDetails(error: unknown): Record<string, string> {
 }
 
 type ConversationVerification =
-  | { ok: true; conversation: any; peerId: string }
+  | { ok: true; conversation: any; memberIds: string[] }
   | { ok: false; response: Response };
 
 async function verifyConversation(
@@ -67,46 +67,68 @@ async function verifyConversation(
   markStage("conversation lookup");
   const { data: conversation, error: conversationError } = await admin
     .from("conversations")
-    .select("id, user_a, user_b, moderation_mode")
+    .select("id, conversation_type, moderation_mode")
     .eq("id", conversationId)
     .maybeSingle();
 
   if (conversationError) throw conversationError;
-  if (!conversation || (conversation.user_a !== userId && conversation.user_b !== userId)) {
+  if (!conversation) {
     return { ok: false, response: jsonResponse(403, { error: "You don't have access to this conversation." }) };
   }
 
-  const peerId = conversation.user_a === userId ? conversation.user_b : conversation.user_a;
+  markStage("active membership verification");
+  const { data: memberships, error: membershipError } = await admin
+    .from("conversation_members")
+    .select("user_id")
+    .eq("conversation_id", conversationId)
+    .is("left_at", null);
+
+  if (membershipError) throw membershipError;
+  const memberIds = [...new Set((memberships || []).map((item: any) => item.user_id))];
+  if (!memberIds.includes(userId)) {
+    return { ok: false, response: jsonResponse(403, { error: "You don't have access to this conversation." }) };
+  }
+
   markStage("conversation profile verification");
   const { data: profiles, error: profilesError } = await admin
     .from("profiles")
     .select("id, is_deleted")
-    .in("id", [userId, peerId]);
+    .in("id", memberIds);
 
   if (profilesError) throw profilesError;
-  if (!profiles || profiles.length !== 2 || profiles.some((profile: any) => profile.is_deleted)) {
+  if (!profiles || profiles.length !== memberIds.length || profiles.some((profile: any) => profile.is_deleted)) {
     return { ok: false, response: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }) };
   }
 
-  markStage("conversation block verification");
-  const blockFilter =
-    "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
-    "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
-  const { data: blocks, error: blocksError } = await admin
-    .from("user_blocks")
-    .select("blocker_id")
-    .or(blockFilter)
-    .limit(1);
+  if (conversation.conversation_type === "direct") {
+    if (memberIds.length !== 2) {
+      return { ok: false, response: jsonResponse(403, { error: "This direct conversation could not be verified." }) };
+    }
+    const peerId = memberIds.find((id) => id !== userId);
+    if (!peerId) {
+      return { ok: false, response: jsonResponse(403, { error: "This direct conversation could not be verified." }) };
+    }
 
-  if (blocksError) throw blocksError;
-  if (blocks?.length) {
-    return {
-      ok: false,
-      response: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }),
-    };
+    markStage("conversation block verification");
+    const blockFilter =
+      "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
+      "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
+    const { data: blocks, error: blocksError } = await admin
+      .from("user_blocks")
+      .select("blocker_id")
+      .or(blockFilter)
+      .limit(1);
+
+    if (blocksError) throw blocksError;
+    if (blocks?.length) {
+      return {
+        ok: false,
+        response: jsonResponse(403, { error: "Messaging is unavailable in this conversation." }),
+      };
+    }
   }
 
-  return { ok: true, conversation, peerId };
+  return { ok: true, conversation, memberIds };
 }
 
 async function updateProfile(
