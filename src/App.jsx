@@ -2685,7 +2685,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   <span>
                     <IconButton
                       aria-label="Conversation options"
-                      disabled={loadingBlocks || peerAccountDeleted}
+                      disabled={loadingBlocks}
                       onClick={(event) => setBlockMenuAnchor(event.currentTarget)}
                     >
                       <MoreVertIcon />
