@@ -2529,3 +2529,33 @@ end
 $$;
 
 grant update on table public.conversations to service_role;
+
+
+-- Removed members may read only their own membership row so Realtime can notify
+-- their clients that access has ended; current rosters remain active-member only.
+drop policy if exists "Active group members can view active roster" on public.conversation_members;
+drop policy if exists "Active members can view the roster and users can view their own membership" on public.conversation_members;
+create policy "Active members can view the roster and users can view their own membership"
+  on public.conversation_members for select to authenticated
+  using (
+    user_id = (select auth.uid())
+    or (left_at is null and private.is_conversation_member(conversation_id))
+  );
+
+-- Hide stale read receipts for people who have left or been removed.
+drop policy if exists "Conversation members can view read receipts" on public.conversation_reads;
+drop policy if exists "Active members can view current member read receipts" on public.conversation_reads;
+create policy "Active members can view current member read receipts"
+  on public.conversation_reads for select to authenticated
+  using (
+    private.is_conversation_member(conversation_id)
+    and exists (
+      select 1
+      from public.conversation_members cm
+      join public.profiles p on p.id = cm.user_id
+      where cm.conversation_id = conversation_reads.conversation_id
+        and cm.user_id = conversation_reads.user_id
+        and cm.left_at is null
+        and p.is_deleted = false
+    )
+  );
