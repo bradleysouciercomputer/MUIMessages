@@ -67,7 +67,7 @@ async function verifyConversation(
   markStage("conversation lookup");
   const { data: conversation, error: conversationError } = await admin
     .from("conversations")
-    .select("id, user_a, user_b")
+    .select("id, user_a, user_b, moderation_mode")
     .eq("id", conversationId)
     .maybeSingle();
 
@@ -276,7 +276,7 @@ async function sendMessage(
   const verified = await verifyConversation(admin, userId, conversationId, markStage);
   if (!verified.ok) return verified.response;
 
-  if (text) {
+  if (text && verified.conversation.moderation_mode !== "unrestricted") {
     markStage("OpenAI text moderation");
     const moderation = await moderateWithOmni(text);
     if (moderation.flagged) {
@@ -376,14 +376,16 @@ async function editMessage(
   const verified = await verifyConversation(admin, userId, message.conversation_id, markStage);
   if (!verified.ok) return verified.response;
 
-  markStage("OpenAI edited-message moderation");
-  const moderation = await moderateWithOmni(text);
-  if (moderation.flagged) {
-    return jsonResponse(422, {
-      error: "This edited message was flagged by AI moderation. Please revise it and try again.",
-      code: "CONTENT_MODERATED",
-      categories: Object.keys(moderation.categories),
-    });
+  if (verified.conversation.moderation_mode !== "unrestricted") {
+    markStage("OpenAI edited-message moderation");
+    const moderation = await moderateWithOmni(text);
+    if (moderation.flagged) {
+      return jsonResponse(422, {
+        error: "This edited message was flagged by AI moderation. Please revise it and try again.",
+        code: "CONTENT_MODERATED",
+        categories: Object.keys(moderation.categories),
+      });
+    }
   }
 
   markStage("database message update");
