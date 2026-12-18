@@ -155,7 +155,7 @@ Deno.serve(async (request: Request) => {
     stage = "conversation authorization";
     const { data: conversation, error: conversationError } = await userSupabase
       .from("conversations")
-      .select("id, user_a, user_b")
+      .select("id, user_a, user_b, moderation_mode")
       .eq("id", conversationId)
       .maybeSingle();
 
@@ -189,17 +189,19 @@ Deno.serve(async (request: Request) => {
       return jsonResponse(403, { error: "Messaging is unavailable in this conversation." });
     }
 
-    stage = "photo moderation";
-    const moderation = await moderateWithOmni([{
-      type: "image_url",
-      image_url: { url: imageDataUrl(bytes, "image/jpeg") },
-    }]);
-    if (moderation.flagged) {
-      return jsonResponse(422, {
-        error: "This photo was flagged by AI moderation and was not sent. Please choose a different photo.",
-        code: "CONTENT_MODERATED",
-        categories: Object.keys(moderation.categories),
-      });
+    if (conversation.moderation_mode !== "unrestricted") {
+      stage = "photo moderation";
+      const moderation = await moderateWithOmni([{
+        type: "image_url",
+        image_url: { url: imageDataUrl(bytes, "image/jpeg") },
+      }]);
+      if (moderation.flagged) {
+        return jsonResponse(422, {
+          error: "This photo was flagged by AI moderation and was not sent. Please choose a different photo.",
+          code: "CONTENT_MODERATED",
+          categories: Object.keys(moderation.categories),
+        });
+      }
     }
 
     stage = "photo storage";
