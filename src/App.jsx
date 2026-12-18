@@ -2535,16 +2535,23 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         throw new Error("The selected group changed. Please choose the photo again.");
       }
 
-      const filename = crypto.randomUUID() + ".jpg";
-      uploadedPath = target.id + "/" + profile.id + "/" + filename;
-      const { error: uploadError } = await supabase.storage
-        .from(GROUP_PHOTO_BUCKET)
-        .upload(uploadedPath, preparedPhoto, {
-          contentType: "image/jpeg",
-          cacheControl: "3600",
-          upsert: false
-        });
-      if (uploadError) throw uploadError;
+      const formData = new FormData();
+      formData.set("conversation_id", target.id);
+      formData.set("photo", preparedPhoto, "group-photo.jpg");
+      const { data: uploadResult, error: uploadError } = await supabase.functions.invoke(
+        "upload-group-photo",
+        { body: formData }
+      );
+      if (uploadError) {
+        throw new Error(await readFunctionErrorMessage(
+          uploadError,
+          "The group photo couldn't be uploaded."
+        ));
+      }
+      if (!uploadResult?.path || uploadResult.contentType !== "image/jpeg") {
+        throw new Error("The group photo upload didn't return a valid image.");
+      }
+      uploadedPath = uploadResult.path;
 
       const saved = await performGroupAction("set-photo", { photo_path: uploadedPath });
       if (!saved) throw new Error("The group photo couldn't be saved. Please try again.");
