@@ -49,7 +49,8 @@ create table public.conversations (
   constraint conversations_unrestricted_request_check check (
     (unrestricted_requested_by is null and unrestricted_requested_at is null)
     or (
-      unrestricted_requested_by in (user_a, user_b)
+      unrestricted_requested_by is not null
+      and unrestricted_requested_by in (user_a, user_b)
       and unrestricted_requested_at is not null
       and moderation_mode = 'protected'
     )
@@ -1445,22 +1446,20 @@ begin
       check (moderation_mode in ('protected', 'unrestricted'));
   end if;
 
-  if not exists (
-    select 1 from pg_constraint
-    where conrelid = 'public.conversations'::regclass
-      and conname = 'conversations_unrestricted_request_check'
-  ) then
-    alter table public.conversations
-      add constraint conversations_unrestricted_request_check
-      check (
-        (unrestricted_requested_by is null and unrestricted_requested_at is null)
-        or (
-          unrestricted_requested_by in (user_a, user_b)
-          and unrestricted_requested_at is not null
-          and moderation_mode = 'protected'
-        )
-      );
-  end if;
+  alter table public.conversations
+    drop constraint if exists conversations_unrestricted_request_check;
+
+  alter table public.conversations
+    add constraint conversations_unrestricted_request_check
+    check (
+      (unrestricted_requested_by is null and unrestricted_requested_at is null)
+      or (
+        unrestricted_requested_by is not null
+        and unrestricted_requested_by in (user_a, user_b)
+        and unrestricted_requested_at is not null
+        and moderation_mode = 'protected'
+      )
+    );
 end $$;
 
 do $$
