@@ -326,22 +326,55 @@ async function sendMessage(
     if (!(objects || []).some((item: any) => item.name === parts[2] && (item.id || item.metadata))) {
       return jsonResponse(404, { error: "The uploaded photo could not be found. Please choose it again." });
     }
+
+    if (verified.conversation.moderation_mode !== "unrestricted") {
+      markStage("OpenAI photo moderation");
+      const { data: photoFile, error: photoDownloadError } = await admin.storage
+        .from(MESSAGE_PHOTO_BUCKET)
+        .download(imagePath);
+      if (photoDownloadError || !photoFile) {
+        if (photoDownloadError) throw photoDownloadError;
+        throw new Error("The attached photo could not be read for moderation.");
+      }
+      const photoBytes = new Uint8Array(await photoFile.arrayBuffer());
+      if (photoBytes.length <= 0 || photoBytes.length > 10 * 1024 * 1024 || !isJpeg(photoBytes)) {
+        return jsonResponse(415, { error: "The attached photo is invalid. Please choose it again." });
+      }
+      const photoModeration = await moderateWithOmni([{
+        type: "image_url",
+        image_url: { url: imageDataUrl(photoBytes, "image/jpeg") },
+      }]);
+      if (photoModeration.flagged) {
+        return jsonResponse(422, {
+          error: "This photo was flagged by AI moderation and was not sent. Please choose a different photo.",
+          code: "CONTENT_MODERATED",
+          categories: Object.keys(photoModeration.categories),
+        });
+      }
+    }
   }
 
   markStage("database message insert");
-  const { data: message, error: insertError } = await admin
-    .from("messages")
-    .insert({
-      conversation_id: conversationId,
-      sender_id: userId,
-      body: text,
-      image_path: imagePath,
-      image_content_type: imagePath ? "image/jpeg" : null,
-    })
-    .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
-    .single();
+  const { data: insertedRows, error: insertError } = await admin.rpc(
+    "insert_message_with_moderation_mode",
+    {
+      p_conversation_id: conversationId,
+      p_sender_id: userId,
+      p_body: text,
+      p_image_path: imagePath,
+      p_image_content_type: imagePath ? "image/jpeg" : null,
+      p_expected_moderation_mode: verified.conversation.moderation_mode,
+    },
+  );
 
   if (insertError) throw insertError;
+  const message = Array.isArray(insertedRows) ? insertedRows[0] : null;
+  if (!message) {
+    return jsonResponse(409, {
+      error: "Chat moderation settings changed while you were sending. Please try again.",
+      code: "MODERATION_MODE_CHANGED",
+    });
+  }
   return jsonResponse(200, { message });
 }
 
@@ -389,15 +422,24 @@ async function editMessage(
   }
 
   markStage("database message update");
-  const { data: updated, error: updateError } = await admin
-    .from("messages")
-    .update({ body: text })
-    .eq("id", messageId)
-    .eq("sender_id", userId)
-    .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
-    .single();
+  const { data: updatedRows, error: updateError } = await admin.rpc(
+    "update_message_with_moderation_mode",
+    {
+      p_message_id: messageId,
+      p_sender_id: userId,
+      p_body: text,
+      p_expected_moderation_mode: verified.conversation.moderation_mode,
+    },
+  );
 
   if (updateError) throw updateError;
+  const updated = Array.isArray(updatedRows) ? updatedRows[0] : null;
+  if (!updated) {
+    return jsonResponse(409, {
+      error: "Chat moderation settings changed while you were editing. Please try again.",
+      code: "MODERATION_MODE_CHANGED",
+    });
+  }
   return jsonResponse(200, { message: updated });
 }
 
