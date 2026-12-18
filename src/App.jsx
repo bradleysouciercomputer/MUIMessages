@@ -3165,7 +3165,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     size="small"
                   >
                     {isGroupConversation
-                      ? <GroupPhotoAvatar photoPath={selectedConversation.photo_path} size={36} />
+                      ? <GroupPhotoAvatar photoPath={selectedConversation?.photo_path} size={36} />
                       : <PresenceAvatar
                           profile={selectedPeer}
                           online={Boolean(selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id])}
@@ -3634,7 +3634,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             {groupDialogError && <Alert severity="error">{groupDialogError}</Alert>}
             {groupDialogWarning && <Alert severity="warning">{groupDialogWarning}</Alert>}
             <Stack direction="row" spacing={2} alignItems="center">
-              <GroupPhotoAvatar photoPath={selectedConversation.photo_path} size={80} />
+              <GroupPhotoAvatar photoPath={selectedConversation?.photo_path} size={80} />
               <Stack spacing={0.75} sx={{ minWidth: 0 }}>
                 <Typography variant="subtitle2">Group photo</Typography>
                 {myGroupMembership?.role === "owner" ? (
@@ -3646,9 +3646,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       onClick={() => groupPhotoInputRef.current?.click()}
                       disabled={groupActionBusy || groupPhotoBusy}
                     >
-                      {groupPhotoBusy ? "Uploading…" : selectedConversation.photo_path ? "Change photo" : "Add photo"}
+                      {groupPhotoBusy ? "Uploading…" : selectedConversation?.photo_path ? "Change photo" : "Add photo"}
                     </Button>
-                    {selectedConversation.photo_path && (
+                    {selectedConversation?.photo_path && (
                       <Button
                         size="small"
                         color="error"
