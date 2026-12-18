@@ -1447,8 +1447,9 @@ begin
   end if;
 end $$;
 
--- The Edge Functions call these restricted RPCs as service_role. They atomically
--- verify that the chat mode still matches the one used for moderation.
+-- The Edge Functions call these restricted RPCs as service_role. They lock
+-- the conversation row shared while checking the mode and writing the message,
+-- so a switch back to Protected cannot race with an in-flight send or edit.
 create or replace function public.insert_message_with_moderation_mode(
   p_conversation_id uuid,
   p_sender_id uuid,
@@ -1462,18 +1463,31 @@ language plpgsql
 security invoker
 set search_path = ''
 as $$
+declare
+  v_conversation public.conversations%rowtype;
+  v_message public.messages%rowtype;
 begin
-  return query
+  select *
+  into v_conversation
+  from public.conversations c
+  where c.id = p_conversation_id
+  for share;
+
+  if not found
+     or v_conversation.moderation_mode <> p_expected_moderation_mode
+     or (p_sender_id <> v_conversation.user_a and p_sender_id <> v_conversation.user_b) then
+    return;
+  end if;
+
   insert into public.messages (
     conversation_id, sender_id, body, image_path, image_content_type
   )
-  select
-    c.id, p_sender_id, p_body, p_image_path, p_image_content_type
-  from public.conversations c
-  where c.id = p_conversation_id
-    and c.moderation_mode = p_expected_moderation_mode
-    and (p_sender_id = c.user_a or p_sender_id = c.user_b)
-  returning *;
+  values (
+    p_conversation_id, p_sender_id, p_body, p_image_path, p_image_content_type
+  )
+  returning * into v_message;
+
+  return next v_message;
 end;
 $$;
 
@@ -1488,17 +1502,42 @@ language plpgsql
 security invoker
 set search_path = ''
 as $$
+declare
+  v_conversation public.conversations%rowtype;
+  v_conversation_id uuid;
+  v_message public.messages%rowtype;
 begin
-  return query
+  select m.conversation_id
+  into v_conversation_id
+  from public.messages m
+  where m.id = p_message_id
+    and m.sender_id = p_sender_id;
+
+  if not found then
+    return;
+  end if;
+
+  select *
+  into v_conversation
+  from public.conversations c
+  where c.id = v_conversation_id
+  for share;
+
+  if not found
+     or v_conversation.moderation_mode <> p_expected_moderation_mode
+     or (p_sender_id <> v_conversation.user_a and p_sender_id <> v_conversation.user_b) then
+    return;
+  end if;
+
   update public.messages m
   set body = p_body
-  from public.conversations c
   where m.id = p_message_id
     and m.sender_id = p_sender_id
-    and c.id = m.conversation_id
-    and c.moderation_mode = p_expected_moderation_mode
-    and (p_sender_id = c.user_a or p_sender_id = c.user_b)
-  returning m.*;
+  returning * into v_message;
+
+  if found then
+    return next v_message;
+  end if;
 end;
 $$;
 
