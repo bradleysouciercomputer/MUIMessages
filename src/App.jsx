@@ -1325,6 +1325,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [moderationBusy, setModerationBusy] = useState(false);
   const [moderationError, setModerationError] = useState("");
   const [moderationSuccess, setModerationSuccess] = useState("");
+  const [acceptedGroupConsentKey, setAcceptedGroupConsentKey] = useState("");
   const [profileDialogProfile, setProfileDialogProfile] = useState(null);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
   const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
@@ -1447,6 +1448,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setGroupDialogWarning("");
     setGroupUsername("");
   }, [selectedId, selectedConversation?.title]);
+
+  useEffect(() => {
+    if (!selectedConversation?.unrestricted_requested_by) setAcceptedGroupConsentKey("");
+  }, [selectedConversation?.id, selectedConversation?.unrestricted_requested_by]);
   const presenceConversationKey = useMemo(() => {
     if (loadingBlocks) return "";
 
@@ -2551,7 +2556,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           .remove([uploadedPath]);
         if (cleanupError) console.warn("Could not clean up an unused group photo:", cleanupError.message);
       }
-      setGroupDialogError(error.message || "The group photo couldn't be uploaded.");
+      setGroupDialogError((current) => current || error.message || "The group photo couldn't be uploaded.");
     } finally {
       setGroupPhotoBusy(false);
     }
@@ -2760,8 +2765,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         const accepted = Number(data.accepted_count || 0);
         const required = Number(data.required_count || 0);
         if (data.conversation.moderation_mode === "unrestricted") {
+          setAcceptedGroupConsentKey("");
           setModerationSuccess("Everyone agreed. AI moderation is now off for this group.");
         } else {
+          setAcceptedGroupConsentKey(data.conversation.id + ":" + data.conversation.unrestricted_requested_by);
           const remaining = Math.max(0, required - accepted);
           setModerationSuccess(
             "Your agreement was saved. " + accepted + " of " + required +
@@ -2773,12 +2780,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       } else if (action === "accept-unrestricted") {
         setModerationSuccess("Your agreement was saved. This conversation is now Unrestricted.");
       } else if (action === "request-unrestricted") {
+        setAcceptedGroupConsentKey("");
         setModerationSuccess("Your request was sent. AI moderation stays on until everyone agrees.");
       } else if (action === "decline-unrestricted") {
+        setAcceptedGroupConsentKey("");
         setModerationSuccess("The request was declined. This conversation remains Protected.");
       } else if (action === "cancel-unrestricted") {
+        setAcceptedGroupConsentKey("");
         setModerationSuccess("Your request was cancelled. This conversation remains Protected.");
       } else if (action === "set-protected") {
+        setAcceptedGroupConsentKey("");
         setModerationSuccess("AI moderation is back on for this conversation.");
       }
     } catch (error) {
@@ -3666,7 +3677,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                 <Button
                   variant="outlined"
                   onClick={renameGroup}
-                  disabled={groupActionBusy || !groupTitleDraft.trim() || groupTitleDraft.trim() === selectedConversation?.title}
+                  disabled={groupActionBusy || groupPhotoBusy || !groupTitleDraft.trim() || groupTitleDraft.trim() === selectedConversation?.title}
                 >
                   Save
                 </Button>
@@ -3710,7 +3721,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                               user_id: member.user_id,
                               role: member.role === "admin" ? "member" : "admin"
                             })}
-                            disabled={groupActionBusy}
+                            disabled={groupActionBusy || groupPhotoBusy}
                           >
                             {member.role === "admin" ? "Remove admin" : "Make admin"}
                           </Button>
@@ -3719,7 +3730,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                           size="small"
                           color="error"
                           onClick={() => performGroupAction("remove-member", { user_id: member.user_id })}
-                          disabled={groupActionBusy}
+                          disabled={groupActionBusy || groupPhotoBusy}
                         >
                           Remove
                         </Button>
@@ -3746,22 +3757,22 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     }}
                     fullWidth
                     size="small"
-                    disabled={groupActionBusy}
+                    disabled={groupActionBusy || groupPhotoBusy}
                   />
-                  <Button variant="outlined" onClick={addGroupMember} disabled={groupActionBusy || !groupUsername.trim()}>
+                  <Button variant="outlined" onClick={addGroupMember} disabled={groupActionBusy || groupPhotoBusy || !groupUsername.trim()}>
                     Add
                   </Button>
                 </Stack>
               </>
             )}
             <Divider />
-            <Button color="error" variant="outlined" onClick={() => performGroupAction("leave")} disabled={groupActionBusy}>
+            <Button color="error" variant="outlined" onClick={() => performGroupAction("leave")} disabled={groupActionBusy || groupPhotoBusy}>
               Leave group
             </Button>
           </Stack>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setGroupInfoOpen(false)} disabled={groupActionBusy}>Close</Button>
+          <Button onClick={() => setGroupInfoOpen(false)} disabled={groupActionBusy || groupPhotoBusy}>Close</Button>
         </DialogActions>
       </Dialog>
 
@@ -3969,11 +3980,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                 <Button
                   variant="contained"
                   onClick={() => updateConversationModeration("accept-unrestricted")}
-                  disabled={moderationBusy || conversationUnavailable}
+                  disabled={moderationBusy || conversationUnavailable || (
+                    isGroupConversation &&
+                    acceptedGroupConsentKey === (selectedConversation.id + ":" + selectedConversation.unrestricted_requested_by)
+                  )}
                 >
                   {moderationBusy
                     ? "Please wait…"
-                    : isGroupConversation ? "Agree to request" : "Accept and turn off moderation"}
+                    : isGroupConversation
+                      ? acceptedGroupConsentKey === (selectedConversation.id + ":" + selectedConversation.unrestricted_requested_by)
+                        ? "Agreement saved"
+                        : "Agree to request"
+                      : "Accept and turn off moderation"}
                 </Button>
                 <Button
                   onClick={() => updateConversationModeration("decline-unrestricted")}
