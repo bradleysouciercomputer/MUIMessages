@@ -1629,14 +1629,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       if (!active || !payload?.new?.id) return;
       const updated = payload.new;
       setConversations((current) => current.map((item) => (
-        item.id === updated.id
-          ? {
-              ...item,
-              moderation_mode: updated.moderation_mode,
-              unrestricted_requested_by: updated.unrestricted_requested_by,
-              unrestricted_requested_at: updated.unrestricted_requested_at,
-            }
-          : item
+        item.id === updated.id ? { ...item, ...updated } : item
       )));
     };
 
@@ -1647,18 +1640,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         {
           event: "UPDATE",
           schema: "public",
-          table: "conversations",
-          filter: "user_a=eq." + profile.id
-        },
-        applyModerationUpdate
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "conversations",
-          filter: "user_b=eq." + profile.id
+          table: "conversations"
         },
         applyModerationUpdate
       )
@@ -1687,7 +1669,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           const separator = entry.indexOf(":");
           return {
             conversationId: entry.slice(0, separator),
-            peerId: entry.slice(separator + 1)
+            peerIds: entry.slice(separator + 1).split(",").filter(Boolean)
           };
         })
       : [];
@@ -1698,33 +1680,29 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       map.delete(peerId);
     };
 
-    const updatePresence = (channel, peerId, channelHealthy) => {
+    const updatePresence = (channel, peerIds, channelHealthy) => {
       if (!active || !channelHealthy) return;
       const entries = Object.values(channel.presenceState()).flat();
-      const isOnline = entries.some((entry) =>
-        entry.user_id === peerId && entry.online === true
-      );
+      const onlineIds = new Set(entries.filter((entry) => entry.online === true).map((entry) => entry.user_id));
 
-      if (isOnline) {
-        clearTimer(offlineTimers, peerId);
-        clearTimer(disconnectTimers, peerId);
-        setOnlineUsers((current) => (
-          current[peerId] === true ? current : { ...current, [peerId]: true }
-        ));
-      } else {
-        clearTimer(offlineTimers, peerId);
-        const timer = setTimeout(() => {
-          offlineTimers.delete(peerId);
-          if (!active) return;
-          setOnlineUsers((current) => (
-            current[peerId] === false ? current : { ...current, [peerId]: false }
-          ));
-        }, 1400);
-        offlineTimers.set(peerId, timer);
+      for (const peerId of peerIds) {
+        if (onlineIds.has(peerId)) {
+          clearTimer(offlineTimers, peerId);
+          clearTimer(disconnectTimers, peerId);
+          setOnlineUsers((current) => current[peerId] === true ? current : { ...current, [peerId]: true });
+        } else {
+          clearTimer(offlineTimers, peerId);
+          const timer = setTimeout(() => {
+            offlineTimers.delete(peerId);
+            if (!active) return;
+            setOnlineUsers((current) => current[peerId] === false ? current : { ...current, [peerId]: false });
+          }, 1400);
+          offlineTimers.set(peerId, timer);
+        }
       }
     };
 
-    conversationsToWatch.forEach(({ conversationId, peerId }) => {
+    conversationsToWatch.forEach(({ conversationId, peerIds }) => {
       const channel = supabase.channel("conversation:" + conversationId, {
         config: {
           private: true,
@@ -1733,7 +1711,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       });
       let channelHealthy = false;
 
-      const sync = () => updatePresence(channel, peerId, channelHealthy);
+      const sync = () => updatePresence(channel, peerIds, channelHealthy);
 
       channel
         .on("presence", { event: "sync" }, sync)
@@ -1905,6 +1883,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       )
       .on(
         "postgres_changes",
+        { event: "*", schema: "public", table: "conversation_members" },
+        () => {
+          refreshConversations().catch((refreshError) => {
+            setPageError(refreshError.message || "Could not refresh group members.");
+          });
+        }
+      )
+      .on(
+        "postgres_changes",
         { event: "*", schema: "public", table: "user_blocks" },
         (payload) => {
           const changed = payload.eventType === "DELETE" ? payload.old : payload.new;
@@ -1991,6 +1978,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   useEffect(() => {
     let active = true;
     setPeerTyping(false);
+    setTypingUserIds([]);
+    typingTimersRef.current.forEach((timer) => clearTimeout(timer));
+    typingTimersRef.current.clear();
     setTypingReady(false);
     typingReadyRef.current = false;
     typingActiveRef.current = false;
@@ -2020,52 +2010,59 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     const syncSelectedPresence = () => {
       if (!active) return;
       const entries = Object.values(channel.presenceState()).flat();
-      const isPeerOnline = entries.some((entry) =>
-        entry.user_id === selectedPeerId && entry.online === true
-      );
-
+      const onlineIds = new Set(entries.filter((entry) => entry.online === true).map((entry) => entry.user_id));
+      const peerIds = (selectedConversation?.members || [])
+        .filter((member) => member.user_id !== profile.id && !member.is_deleted)
+        .map((member) => member.user_id);
       if (selectedDisconnectTimerRef.current) {
         clearTimeout(selectedDisconnectTimerRef.current);
         selectedDisconnectTimerRef.current = null;
       }
-
-      if (isPeerOnline) {
-        if (selectedOfflineTimerRef.current) {
-          clearTimeout(selectedOfflineTimerRef.current);
+      for (const peerId of peerIds) {
+        if (onlineIds.has(peerId)) {
+          if (selectedOfflineTimerRef.current) clearTimeout(selectedOfflineTimerRef.current);
           selectedOfflineTimerRef.current = null;
+          setOnlineUsers((current) => current[peerId] === true ? current : { ...current, [peerId]: true });
+        } else {
+          if (selectedOfflineTimerRef.current) clearTimeout(selectedOfflineTimerRef.current);
+          selectedOfflineTimerRef.current = setTimeout(() => {
+            selectedOfflineTimerRef.current = null;
+            if (!active) return;
+            setOnlineUsers((current) => current[peerId] === false ? current : { ...current, [peerId]: false });
+          }, 1400);
         }
-        setOnlineUsers((current) => (
-          current[selectedPeerId] === true ? current : { ...current, [selectedPeerId]: true }
-        ));
-      } else if (!selectedOfflineTimerRef.current) {
-        selectedOfflineTimerRef.current = setTimeout(() => {
-          selectedOfflineTimerRef.current = null;
-          if (!active) return;
-          setOnlineUsers((current) => (
-            current[selectedPeerId] === false ? current : { ...current, [selectedPeerId]: false }
-          ));
-        }, 1400);
       }
     };
 
     const receiveTyping = ({ payload }) => {
-      if (!active || payload?.user_id !== selectedPeerId) return;
+      const senderId = payload?.user_id;
+      if (!active || !senderId || senderId === profile.id) return;
+      if (!(selectedConversation?.members || []).some((member) => member.user_id === senderId)) return;
 
       if (payload.typing === true) {
+        setTypingUserIds((current) => current.includes(senderId) ? current : [...current, senderId]);
         setPeerTyping(true);
-        if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
-        // A missed stop event (for example, a closed laptop) must not leave
-        // the other person's typing indicator stuck forever.
-        peerTypingTimerRef.current = setTimeout(() => {
-          peerTypingTimerRef.current = null;
-          if (active) setPeerTyping(false);
+        const previousTimer = typingTimersRef.current.get(senderId);
+        if (previousTimer) clearTimeout(previousTimer);
+        const timer = setTimeout(() => {
+          typingTimersRef.current.delete(senderId);
+          if (!active) return;
+          setTypingUserIds((current) => {
+            const next = current.filter((id) => id !== senderId);
+            setPeerTyping(next.length > 0);
+            return next;
+          });
         }, 6500);
+        typingTimersRef.current.set(senderId, timer);
       } else if (payload.typing === false) {
-        if (peerTypingTimerRef.current) {
-          clearTimeout(peerTypingTimerRef.current);
-          peerTypingTimerRef.current = null;
-        }
-        setPeerTyping(false);
+        const previousTimer = typingTimersRef.current.get(senderId);
+        if (previousTimer) clearTimeout(previousTimer);
+        typingTimersRef.current.delete(senderId);
+        setTypingUserIds((current) => {
+          const next = current.filter((id) => id !== senderId);
+          setPeerTyping(next.length > 0);
+          return next;
+        });
       }
     };
 
@@ -2154,6 +2151,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       typingReadyRef.current = false;
       setTypingReady(false);
       setPeerTyping(false);
+      setTypingUserIds([]);
+      typingTimersRef.current.forEach((timer) => clearTimeout(timer));
+      typingTimersRef.current.clear();
       if (peerTypingTimerRef.current) {
         clearTimeout(peerTypingTimerRef.current);
         peerTypingTimerRef.current = null;
@@ -2301,6 +2301,77 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     setNewMessageOpen(false);
   }
 
+
+
+  async function createGroup(title, memberIds) {
+    const { data, error } = await supabase.functions.invoke("manage-groups", {
+      body: { action: "create", title, member_ids: memberIds }
+    });
+    if (error) throw new Error(await readFunctionErrorMessage(error, "The group couldn't be created."));
+    if (!data?.conversation?.id) throw new Error("The group wasn't created. Please try again.");
+    await refreshConversations();
+    setSelectedId(data.conversation.id);
+    setNewGroupOpen(false);
+  }
+
+  async function performGroupAction(action, extra = {}) {
+    if (!selectedConversation || !isGroupConversation || groupActionBusy) return false;
+    setGroupActionBusy(true);
+    setGroupDialogError("");
+    try {
+      const { data, error } = await supabase.functions.invoke("manage-groups", {
+        body: { action, conversation_id: selectedConversation.id, ...extra }
+      });
+      if (error) throw new Error(await readFunctionErrorMessage(error, "The group action couldn't be completed."));
+      if (action === "leave") {
+        setGroupInfoOpen(false);
+        setSelectedId(null);
+      } else if (data?.conversation?.id) {
+        setConversations((current) => current.map((item) =>
+          item.id === data.conversation.id ? { ...item, ...data.conversation } : item
+        ));
+      }
+      await refreshConversations();
+      return true;
+    } catch (error) {
+      setGroupDialogError(error.message || "The group action couldn't be completed.");
+      return false;
+    } finally {
+      setGroupActionBusy(false);
+    }
+  }
+
+  async function addGroupMember() {
+    const cleanUsername = groupUsername.trim().replace(/^@/, "").toLowerCase();
+    if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
+      setGroupDialogError("Enter a valid username.");
+      return;
+    }
+    const { data: target, error } = await supabase
+      .from("profiles")
+      .select("id, username, is_deleted")
+      .eq("username", cleanUsername)
+      .maybeSingle();
+    if (error) {
+      setGroupDialogError(error.message || "That account couldn't be found.");
+      return;
+    }
+    if (!target || target.is_deleted) {
+      setGroupDialogError("We couldn't find an active account with that username.");
+      return;
+    }
+    const ok = await performGroupAction("add-member", { user_id: target.id });
+    if (ok) setGroupUsername("");
+  }
+
+  async function renameGroup() {
+    const cleanTitle = groupTitleDraft.trim();
+    if (!cleanTitle || cleanTitle.length > 60) {
+      setGroupDialogError("Group names must contain 1–60 characters.");
+      return;
+    }
+    await performGroupAction("rename", { title: cleanTitle });
+  }
 
   async function handlePhotoSelection(event) {
     const file = event.target.files?.[0];
