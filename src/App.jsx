@@ -679,6 +679,10 @@ function NewGroupDialog({ open, onClose, onCreate, currentUser, userBlocks }) {
       setError("That person is already selected.");
       return;
     }
+    if (members.length >= 49) {
+      setError("Groups can have up to 50 members, including you.");
+      return;
+    }
     setAdding(true);
     setError("");
     try {
@@ -750,7 +754,7 @@ function NewGroupDialog({ open, onClose, onCreate, currentUser, userBlocks }) {
                 fullWidth
                 size="small"
               />
-              <Button onClick={addMember} disabled={adding || !username.trim()} variant="outlined">
+              <Button onClick={addMember} disabled={adding || members.length >= 49 || !username.trim()} variant="outlined">
                 {adding ? <CircularProgress size={20} /> : "Add"}
               </Button>
             </Stack>
@@ -1928,11 +1932,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           const updatedProfile = payload.new;
           if (!updatedProfile?.id) return;
 
-          setConversations((current) => current.map((conversation) => (
-            conversation.peer?.id === updatedProfile.id
-              ? { ...conversation, peer: { ...conversation.peer, ...updatedProfile } }
-              : conversation
-          )));
+          setConversations((current) => current.map((conversation) => ({
+            ...conversation,
+            peer: conversation.peer?.id === updatedProfile.id
+              ? { ...conversation.peer, ...updatedProfile }
+              : conversation.peer,
+            members: (conversation.members || []).map((member) =>
+              member.user_id === updatedProfile.id ? { ...member, ...updatedProfile } : member
+            )
+          })));
 
           if (updatedProfile.id === profile.id) {
             onProfileUpdate((current) => ({ ...current, ...updatedProfile }));
@@ -1953,20 +1961,26 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               is_deleted: true,
               detailsHidden: false
             };
-            setConversations((current) => current.map((conversation) => (
-              conversation.peer?.id === updatedIdentity.id
-                ? { ...conversation, peer: deletedPeer }
-                : conversation
-            )));
+            setConversations((current) => current.map((conversation) => ({
+              ...conversation,
+              peer: conversation.peer?.id === updatedIdentity.id ? deletedPeer : conversation.peer,
+              members: (conversation.members || []).map((member) =>
+                member.user_id === updatedIdentity.id ? { ...member, ...deletedPeer } : member
+              )
+            })));
             setProfileDialogProfile((current) =>
               current?.id === updatedIdentity.id ? deletedPeer : current
             );
           } else {
-            setConversations((current) => current.map((conversation) => (
-              conversation.peer?.id === updatedIdentity.id
-                ? { ...conversation, peer: { ...conversation.peer, ...updatedIdentity } }
-                : conversation
-            )));
+            setConversations((current) => current.map((conversation) => ({
+              ...conversation,
+              peer: conversation.peer?.id === updatedIdentity.id
+                ? { ...conversation.peer, ...updatedIdentity }
+                : conversation.peer,
+              members: (conversation.members || []).map((member) =>
+                member.user_id === updatedIdentity.id ? { ...member, ...updatedIdentity } : member
+              )
+            })));
           }
         }
       )
@@ -2961,6 +2975,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                             : selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id]
                               ? "Online"
                               : "@" + (selectedConversation.peer?.username || "unknown")}
+                  </Typography>
                   <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
                     {(isGroupConversation ? "Group · " : "") + (selectedConversation.moderation_mode === "unrestricted"
                       ? "Unrestricted chat"
@@ -3408,14 +3423,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               {selectedGroupMembers.map((member) => (
                 <ListItemButton key={member.user_id} disableRipple sx={{ px: 0, cursor: "default" }}>
                   <ListItemAvatar>
-                    <ProfileAvatar profile={visibleProfileFor(member, userBlocks, profile.id)} sx={{ width: 36, height: 36 }} />
+                    <PresenceAvatar
+                      profile={visibleProfileFor(member, userBlocks, profile.id)}
+                      online={Boolean(member.user_id !== profile.id && !member.is_deleted && onlineUsers[member.user_id])}
+                      sx={{ width: 36, height: 36 }}
+                    />
                   </ListItemAvatar>
                   <ListItemText
                     primary={member.user_id === profile.id ? (member.display_name || "You") : (member.display_name || "@" + member.username)}
                     secondary={"@" + member.username + " · " + (member.role === "owner" ? "Owner" : member.role === "admin" ? "Admin" : "Member")}
                   />
                   {canManageGroup && member.role !== "owner" && member.user_id !== profile.id && (
-                    <Stack direction="row" spacing={0.25}>
+                    <Stack direction="row" spacing={0.25} useFlexGap sx={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
                       {myGroupMembership?.role === "owner" && (
                         <Button
                           size="small"
@@ -3591,11 +3610,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               </MenuItem>
             )}
           </>
-        )}
-        {isGroupConversation && (
-          <MenuItem onClick={() => { setBlockMenuAnchor(null); setGroupDialogError(""); setGroupInfoOpen(true); }}>
-            Leave group…
-          </MenuItem>
         )}
       </Menu>
 
