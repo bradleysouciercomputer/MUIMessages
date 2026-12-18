@@ -20,6 +20,8 @@ function safeError(error: unknown): string {
     "Enter a group name of 1–60 characters.",
     "A group needs at least two other people and can have at most 50 members.",
     "A person can only be added once.",
+    "At least two active members are required.",
+    "That person is already in this group.",
     "The group creator account is unavailable.",
     "One or more selected accounts are unavailable.",
     "A group cannot include people who have blocked one another.",
