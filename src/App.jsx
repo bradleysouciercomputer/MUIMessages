@@ -2694,6 +2694,28 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                 </Tooltip>
               </Box>
               <Divider />
+              {selectedConversation.unrestricted_requested_by && (
+                <Alert
+                  severity={selectedConversation.unrestricted_requested_by === profile.id ? "info" : "warning"}
+                  sx={{ borderRadius: 0, alignItems: "center" }}
+                  action={selectedConversation.unrestricted_requested_by !== profile.id ? (
+                    <Button
+                      size="small"
+                      color="inherit"
+                      onClick={() => {
+                        setModerationError("");
+                        setModerationDialogOpen(true);
+                      }}
+                    >
+                      Review
+                    </Button>
+                  ) : undefined}
+                >
+                  {selectedConversation.unrestricted_requested_by === profile.id
+                    ? "Your request to turn off AI moderation is waiting for the other participant. This chat remains Protected."
+                    : "The other participant requested to turn off AI moderation. This chat remains Protected until you agree."}
+                </Alert>
+              )}
               {peerAccountDeleted ? (
                 <Alert severity="info" sx={{ borderRadius: 0 }}>
                   This account was deleted. Existing conversation history remains available, but no new messages can be sent.
