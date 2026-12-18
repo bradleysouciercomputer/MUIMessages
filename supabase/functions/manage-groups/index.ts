@@ -77,6 +77,49 @@ Deno.serve(async (request: Request) => {
       return jsonResponse(400, { error: "The group is invalid." });
     }
 
+    if (action === "cleanup-photo") {
+      const photoPath = body.photo_path;
+      if (typeof photoPath !== "string") {
+        return jsonResponse(400, { error: "The group photo path is invalid." });
+      }
+      const expectedPath = new RegExp(
+        "^" + conversationId + "/" + userId + "/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.jpg$",
+        "i",
+      );
+      if (!expectedPath.test(photoPath)) {
+        return jsonResponse(400, { error: "The group photo path is invalid." });
+      }
+
+      const { data: group, error: groupError } = await admin
+        .from("conversations")
+        .select("id, conversation_type, photo_path")
+        .eq("id", conversationId)
+        .maybeSingle();
+      if (groupError) throw groupError;
+      if (!group || group.conversation_type !== "group") {
+        return jsonResponse(404, { error: "The group could not be found." });
+      }
+      if (group.photo_path === photoPath) {
+        return jsonResponse(409, { error: "That photo is currently being used by the group." });
+      }
+
+      const { data: membership, error: membershipError } = await admin
+        .from("conversation_members")
+        .select("role")
+        .eq("conversation_id", conversationId)
+        .eq("user_id", userId)
+        .is("left_at", null)
+        .maybeSingle();
+      if (membershipError) throw membershipError;
+      if (membership?.role !== "owner") {
+        return jsonResponse(403, { error: "Only the group owner can clean up an unused group photo." });
+      }
+
+      const { error: cleanupError } = await admin.storage.from("group-photos").remove([photoPath]);
+      if (cleanupError) throw cleanupError;
+      return jsonResponse(200, { success: true });
+    }
+
     let rpcName = "";
     let rpcArgs: Record<string, unknown> = {};
 
