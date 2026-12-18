@@ -83,24 +83,10 @@ create policy "Conversation members can view their conversations"
   on public.conversations for select to authenticated
   using ((select auth.uid()) = user_a or (select auth.uid()) = user_b);
 
-create policy "Users can start protected conversations they belong to"
+create policy "Users can start conversations they belong to"
   on public.conversations for insert to authenticated
   with check (
     ((select auth.uid()) = user_a or (select auth.uid()) = user_b)
-    and exists (
-      select 1 from public.profiles a
-      where a.id = conversations.user_a and a.is_deleted = false
-    )
-    and exists (
-      select 1 from public.profiles b
-      where b.id = conversations.user_b and b.is_deleted = false
-    )
-    and not exists (
-      select 1 from public.user_blocks blocked
-      where
-        (blocked.blocker_id = conversations.user_a and blocked.blocked_id = conversations.user_b)
-        or (blocked.blocker_id = conversations.user_b and blocked.blocked_id = conversations.user_a)
-    )
     and moderation_mode = 'protected'
     and unrestricted_requested_by is null
     and unrestricted_requested_at is null
@@ -362,16 +348,28 @@ create policy "Users can unblock people they blocked"
 -- Existing conversations remain readable, but new conversations cannot be
 -- created while either person has blocked the other.
 drop policy if exists "Users can start conversations they belong to" on public.conversations;
-create policy "Users can start conversations they belong to"
+drop policy if exists "Users can start protected conversations they belong to" on public.conversations;
+create policy "Users can start protected conversations they belong to"
   on public.conversations for insert to authenticated
   with check (
     ((select auth.uid()) = user_a or (select auth.uid()) = user_b)
+    and exists (
+      select 1 from public.profiles a
+      where a.id = conversations.user_a and a.is_deleted = false
+    )
+    and exists (
+      select 1 from public.profiles b
+      where b.id = conversations.user_b and b.is_deleted = false
+    )
     and not exists (
       select 1
       from public.user_blocks b
       where (b.blocker_id = user_a and b.blocked_id = user_b)
          or (b.blocker_id = user_b and b.blocked_id = user_a)
     )
+    and moderation_mode = 'protected'
+    and unrestricted_requested_by is null
+    and unrestricted_requested_at is null
   );
 
 -- Enforce blocks at the database level so clients cannot bypass the UI.
