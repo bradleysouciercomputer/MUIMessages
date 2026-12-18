@@ -1444,6 +1444,53 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     };
   }, [refreshConversations]);
 
+  useEffect(() => {
+    let active = true;
+    const applyModerationUpdate = (payload) => {
+      if (!active || !payload?.new?.id) return;
+      const updated = payload.new;
+      setConversations((current) => current.map((item) => (
+        item.id === updated.id
+          ? {
+              ...item,
+              moderation_mode: updated.moderation_mode,
+              unrestricted_requested_by: updated.unrestricted_requested_by,
+              unrestricted_requested_at: updated.unrestricted_requested_at,
+            }
+          : item
+      )));
+    };
+
+    const channel = supabase
+      .channel("conversation-moderation-updates:" + profile.id)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "conversations",
+          filter: "user_a=eq." + profile.id
+        },
+        applyModerationUpdate
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "conversations",
+          filter: "user_b=eq." + profile.id
+        },
+        applyModerationUpdate
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      supabase.removeChannel(channel);
+    };
+  }, [profile.id]);
+
   // Keep a lightweight Presence connection for each conversation. The selected
   // chat has its own combined Presence + Broadcast channel below.
   useEffect(() => {
@@ -1864,29 +1911,6 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             .catch((error) => {
               if (active) setPageError(error.message || "Could not refresh read receipts.");
             });
-        }
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "conversations",
-          filter: "id=eq." + selectedId
-        },
-        (payload) => {
-          if (!active || !payload?.new?.id) return;
-          const updated = payload.new;
-          setConversations((current) => current.map((item) => (
-            item.id === updated.id
-              ? {
-                  ...item,
-                  moderation_mode: updated.moderation_mode,
-                  unrestricted_requested_by: updated.unrestricted_requested_by,
-                  unrestricted_requested_at: updated.unrestricted_requested_at,
-                }
-              : item
-          )));
         }
       )
       .subscribe(async (status) => {
