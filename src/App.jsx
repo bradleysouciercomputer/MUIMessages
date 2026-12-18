@@ -1721,7 +1721,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           if (!active) return;
           if (status === "SUBSCRIBED") {
             channelHealthy = true;
-            clearTimer(disconnectTimers, peerId);
+            peerIds.forEach((peerId) => clearTimer(disconnectTimers, peerId));
             try {
               if (!hideOnlineStatus) {
                 const trackStatus = await channel.track({
@@ -1733,21 +1733,23 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               sync();
             } catch {
               channelHealthy = false;
-              setOnlineUsers((current) => (
-                current[peerId] === false ? current : { ...current, [peerId]: false }
-              ));
+              setOnlineUsers((current) => {
+                const next = { ...current };
+                peerIds.forEach((peerId) => { next[peerId] = false; });
+                return next;
+              });
             }
           } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
             channelHealthy = false;
-            clearTimer(disconnectTimers, peerId);
-            const timer = setTimeout(() => {
-              disconnectTimers.delete(peerId);
-              if (!active || channelHealthy) return;
-              setOnlineUsers((current) => (
-                current[peerId] === false ? current : { ...current, [peerId]: false }
-              ));
-            }, 12000);
-            disconnectTimers.set(peerId, timer);
+            peerIds.forEach((peerId) => {
+              clearTimer(disconnectTimers, peerId);
+              const timer = setTimeout(() => {
+                disconnectTimers.delete(peerId);
+                if (!active || channelHealthy) return;
+                setOnlineUsers((current) => ({ ...current, [peerId]: false }));
+              }, 12000);
+              disconnectTimers.set(peerId, timer);
+            });
           }
         });
 
@@ -2115,17 +2117,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
           typingReadyRef.current = false;
           setTypingReady(false);
           setPeerTyping(false);
-          if (selectedPeerId && !selectedDisconnectTimerRef.current) {
-            selectedDisconnectTimerRef.current = setTimeout(() => {
-              selectedDisconnectTimerRef.current = null;
-              if (!active) return;
-              setOnlineUsers((current) => (
-                current[selectedPeerId] === false
-                  ? current
-                  : { ...current, [selectedPeerId]: false }
-              ));
-            }, 12000);
-          }
+          setTypingUserIds([]);
+          const peers = (selectedConversation?.members || [])
+            .filter((member) => member.user_id !== profile.id)
+            .map((member) => member.user_id);
+          setOnlineUsers((current) => {
+            const next = { ...current };
+            peers.forEach((peerId) => { next[peerId] = false; });
+            return next;
+          });
         }
       });
 
@@ -2183,6 +2183,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   }, [
     selectedId,
     selectedPeerId,
+    selectedConversation,
     profile.id,
     fetchConversationReads,
     conversationUnavailable,
@@ -2814,9 +2815,16 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         >
           <Box className="conversation-sidebar-header" sx={{ px: 2, py: 2, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <Typography variant="h6">Messages</Typography>
-            <Button size="small" startIcon={<AddIcon />} onClick={() => setNewMessageOpen(true)}>
-              New
-            </Button>
+            <Stack direction="row" spacing={0.5} alignItems="center">
+              <Button size="small" startIcon={<AddIcon />} onClick={() => setNewMessageOpen(true)}>
+                New
+              </Button>
+              <Tooltip title="New group">
+                <IconButton aria-label="New group" size="small" onClick={() => setNewGroupOpen(true)}>
+                  <GroupAddOutlinedIcon />
+                </IconButton>
+              </Tooltip>
+            </Stack>
           </Box>
           <Divider />
           <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
@@ -2829,13 +2837,20 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                 <Typography color="text.secondary" textAlign="center">
                   No conversations yet.
                 </Typography>
-                <Button size="small" onClick={() => setNewMessageOpen(true)}>
-                  Start a message
-                </Button>
+                <Stack direction="row" spacing={1}>
+                  <Button size="small" onClick={() => setNewMessageOpen(true)}>
+                    Start a message
+                  </Button>
+                  <Button size="small" startIcon={<GroupAddOutlinedIcon />} onClick={() => setNewGroupOpen(true)}>
+                    New group
+                  </Button>
+                </Stack>
               </Stack>
             ) : (
               <List disablePadding>
                 {sortedConversations.map((conversation) => {
+                  const isGroup = conversation.conversation_type === "group";
+                  const members = conversation.members || [];
                   const peer = visibleProfileFor(conversation.peer, userBlocks, profile.id);
                   const peerBlocked = userBlocks.some((block) =>
                     (block.blocker_id === profile.id && block.blocked_id === peer?.id) ||
@@ -2850,19 +2865,29 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                       sx={{ px: 2, py: 1.5, alignItems: "flex-start" }}
                     >
                       <ListItemAvatar sx={{ minWidth: 48 }}>
-                        <PresenceAvatar
-                          profile={peer}
-                          online={Boolean(peer?.id && !peer.is_deleted && !peerBlocked && onlineUsers[peer.id])}
-                        />
+                        {isGroup ? (
+                          <Avatar><GroupOutlinedIcon /></Avatar>
+                        ) : (
+                          <PresenceAvatar
+                            profile={peer}
+                            online={Boolean(peer?.id && !peer.is_deleted && !peerBlocked && onlineUsers[peer.id])}
+                          />
+                        )}
                       </ListItemAvatar>
                       <ListItemText
-                        primary={peer?.display_name || (peer?.username ? "@" + peer.username : "Unknown user")}
+                        primary={isGroup
+                          ? (conversation.title || "Group chat")
+                          : (peer?.display_name || (peer?.username ? "@" + peer.username : "Unknown user"))}
                         secondary={
-                          peer?.is_deleted
-                            ? "Account deleted" + (lastMessage ? " · " + (lastMessage.sender_id === profile.id ? "You: " : "") + messagePreview(lastMessage) : "")
-                            : lastMessage
-                              ? (lastMessage.sender_id === profile.id ? "You: " : "") + messagePreview(lastMessage)
-                              : peer ? "@" + peer.username : "Conversation"
+                          isGroup
+                            ? (members.length + " members") + (lastMessage
+                                ? " · " + (lastMessage.sender_id === profile.id ? "You: " : (members.find((m) => m.user_id === lastMessage.sender_id)?.display_name || "Member") + ": ") + messagePreview(lastMessage)
+                                : "")
+                            : peer?.is_deleted
+                              ? "Account deleted" + (lastMessage ? " · " + (lastMessage.sender_id === profile.id ? "You: " : "") + messagePreview(lastMessage) : "")
+                              : lastMessage
+                                ? (lastMessage.sender_id === profile.id ? "You: " : "") + messagePreview(lastMessage)
+                                : peer ? "@" + peer.username : "Conversation"
                         }
                         primaryTypographyProps={{ noWrap: true }}
                         secondaryTypographyProps={{ noWrap: true }}
@@ -2893,42 +2918,55 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     <ArrowBackIcon />
                   </IconButton>
                 </Tooltip>
-                <Tooltip title={"View @" + (selectedConversation.peer?.username || "user") + " profile"}>
+                <Tooltip title={isGroupConversation ? "Group information" : "View @" + (selectedConversation.peer?.username || "user") + " profile"}>
                   <IconButton
-                    aria-label={"View @" + (selectedConversation.peer?.username || "user") + " profile"}
-                    onClick={() => setProfileDialogProfile(selectedPeer)}
+                    aria-label={isGroupConversation ? "Group information" : "View @" + (selectedConversation.peer?.username || "user") + " profile"}
+                    onClick={() => isGroupConversation
+                      ? (setGroupDialogError(""), setGroupInfoOpen(true))
+                      : setProfileDialogProfile(selectedPeer)}
                     size="small"
                   >
-                    <PresenceAvatar
-                      profile={selectedPeer}
-                      online={Boolean(selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id])}
-                    />
+                    {isGroupConversation
+                      ? <Avatar sx={{ width: 36, height: 36 }}><GroupOutlinedIcon /></Avatar>
+                      : <PresenceAvatar
+                          profile={selectedPeer}
+                          online={Boolean(selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id])}
+                        />}
                   </IconButton>
                 </Tooltip>
                 <Box sx={{ minWidth: 0, flex: 1 }}>
                   <Typography variant="subtitle1">
-                    {selectedPeer?.display_name || (selectedPeer?.username ? "@" + selectedPeer.username : "Unknown user")}
+                    {isGroupConversation
+                      ? (selectedConversation.title || "Group chat")
+                      : (selectedPeer?.display_name || (selectedPeer?.username ? "@" + selectedPeer.username : "Unknown user"))}
                   </Typography>
                   <Typography
                     variant="caption"
                     color={conversationBlocked ? "text.secondary" : peerTyping ? "primary" : "text.secondary"}
                   >
-                    {peerAccountDeleted
-                      ? "Account deleted"
-                      : conversationBlocked
-                        ? (blockedByMe ? "Blocked" : "You can't message this person")
-                        : peerTyping
-                          ? "typing…"
-                          : selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id]
-                            ? "Online"
-                            : "@" + (selectedConversation.peer?.username || "unknown")}
-                  </Typography>
+                    {isGroupConversation
+                      ? (peerTyping
+                          ? (typingUserIds.length === 1
+                              ? ((selectedGroupMembers.find((member) => member.user_id === typingUserIds[0])?.display_name ||
+                                  selectedGroupMembers.find((member) => member.user_id === typingUserIds[0])?.username ||
+                                  "Someone") + " is typing…")
+                              : typingUserIds.length + " people are typing…")
+                          : selectedGroupMembers.length + " members")
+                      : peerAccountDeleted
+                        ? "Account deleted"
+                        : conversationBlocked
+                          ? (blockedByMe ? "Blocked" : "You can't message this person")
+                          : peerTyping
+                            ? "typing…"
+                            : selectedPeer?.id && !conversationUnavailable && onlineUsers[selectedPeer.id]
+                              ? "Online"
+                              : "@" + (selectedConversation.peer?.username || "unknown")}
                   <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
-                    {selectedConversation.moderation_mode === "unrestricted"
+                    {(isGroupConversation ? "Group · " : "") + (selectedConversation.moderation_mode === "unrestricted"
                       ? "Unrestricted chat"
                       : selectedConversation.unrestricted_requested_by
                         ? "Protected chat · request pending"
-                        : "Protected chat"}
+                        : "Protected chat")}
                   </Typography>
                 </Box>
                 <Tooltip title="Conversation options">
@@ -2961,9 +2999,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     </Button>
                   ) : undefined}
                 >
-                  {selectedConversation.unrestricted_requested_by === profile.id
-                    ? "Your request to turn off AI moderation is waiting for the other participant. This chat remains Protected."
-                    : "The other participant requested to turn off AI moderation. This chat remains Protected until you agree."}
+                  {isGroupConversation
+                    ? (selectedConversation.unrestricted_requested_by === profile.id
+                        ? "Your request is waiting for all other active group members. This group remains Protected."
+                        : "A group member requested to turn off AI moderation. Every active member must agree before this group becomes Unrestricted.")
+                    : (selectedConversation.unrestricted_requested_by === profile.id
+                        ? "Your request to turn off AI moderation is waiting for the other participant. This chat remains Protected."
+                        : "The other participant requested to turn off AI moderation. This chat remains Protected until you agree.")}
                 </Alert>
               )}
               {peerAccountDeleted ? (
@@ -2997,8 +3039,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   <>
                     {messages.map((message) => {
                       const ownMessage = message.sender_id === profile.id;
-                      const senderProfile = ownMessage ? profile : selectedPeer;
-                      const senderAvatarUrl = ownMessage ? ownMessageAvatarUrl : peerMessageAvatarUrl;
+                      const senderMember = selectedGroupMembers.find((member) => member.user_id === message.sender_id);
+                      const senderProfile = ownMessage
+                        ? profile
+                        : (isGroupConversation ? visibleProfileFor(senderMember, userBlocks, profile.id) : selectedPeer);
+                      const senderAvatarUrl = ownMessage ? ownMessageAvatarUrl : (isGroupConversation ? undefined : peerMessageAvatarUrl);
 
                       return (
                         <Box
@@ -3034,6 +3079,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                               overflowWrap: "anywhere"
                             }}
                           >
+                            {isGroupConversation && (
+                              <Typography variant="caption" sx={{ display: "block", fontWeight: 600, mb: 0.35, opacity: 0.85 }}>
+                                {ownMessage ? "You" : (senderProfile?.display_name || (senderProfile?.username ? "@" + senderProfile.username : "Member"))}
+                              </Typography>
+                            )}
                             {message.image_path && (
                               <MessagePhoto path={message.image_path} onOpen={setPhotoToView} />
                             )}
@@ -3052,7 +3102,19 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                               {formatMessageTime(message.created_at)}
                               {message.edited_at ? " · Edited" : ""}
                               {ownMessage && message.id === latestOwnMessage?.id
-                                ? " · " + (latestOwnMessageIsRead ? "Read" : "Sent")
+                                ? " · " + (isGroupConversation
+                                    ? (selectedGroupMembers.filter((member) =>
+                                        member.user_id !== profile.id &&
+                                        conversationReads[member.user_id]?.last_read_at &&
+                                        new Date(conversationReads[member.user_id].last_read_at).getTime() >= new Date(latestOwnMessage.created_at).getTime()
+                                      ).length > 0
+                                        ? selectedGroupMembers.filter((member) =>
+                                            member.user_id !== profile.id &&
+                                            conversationReads[member.user_id]?.last_read_at &&
+                                            new Date(conversationReads[member.user_id].last_read_at).getTime() >= new Date(latestOwnMessage.created_at).getTime()
+                                          ).length + " read"
+                                        : "Sent")
+                                    : (latestOwnMessageIsRead ? "Read" : "Sent"))
                                 : ""}
                             </Typography>
                           </Paper>
@@ -3088,11 +3150,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                           gap: 0.75,
                           width: "100%"
                         }}
-                        aria-label={(selectedPeer?.display_name || selectedPeer?.username || "Someone") + " is typing"}
+                        aria-label={isGroupConversation ? "A group member is typing" : (selectedPeer?.display_name || selectedPeer?.username || "Someone") + " is typing"}
                       >
                         <ProfileAvatar
-                          profile={selectedPeer}
-                          avatarUrl={peerMessageAvatarUrl}
+                          profile={isGroupConversation
+                            ? selectedGroupMembers.find((member) => member.user_id === typingUserIds[0])
+                            : selectedPeer}
+                          avatarUrl={isGroupConversation ? undefined : peerMessageAvatarUrl}
                           sx={{ width: 32, height: 32, flexShrink: 0 }}
                         />
                         <Paper
@@ -3255,9 +3319,14 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
               <Typography color="text.secondary" textAlign="center">
                 Choose a conversation or start a new one.
               </Typography>
-              <Button variant="contained" startIcon={<AddIcon />} onClick={() => setNewMessageOpen(true)}>
-                New message
-              </Button>
+              <Stack direction="row" spacing={1}>
+                <Button variant="contained" startIcon={<AddIcon />} onClick={() => setNewMessageOpen(true)}>
+                  New message
+                </Button>
+                <Button variant="outlined" startIcon={<GroupAddOutlinedIcon />} onClick={() => setNewGroupOpen(true)}>
+                  New group
+                </Button>
+              </Stack>
             </Stack>
           )}
         </Box>
@@ -3303,10 +3372,122 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         </DialogContent>
       </Dialog>
 
+
+      <Dialog
+        open={groupInfoOpen && isGroupConversation}
+        onClose={() => { if (!groupActionBusy) setGroupInfoOpen(false); }}
+        fullWidth
+        maxWidth="sm"
+      >
+        <DialogTitle>Group information</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2} sx={{ pt: 1 }}>
+            {groupDialogError && <Alert severity="error">{groupDialogError}</Alert>}
+            {canManageGroup && (
+              <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "flex-start" }}>
+                <TextField
+                  label="Group name"
+                  value={groupTitleDraft}
+                  onChange={(event) => setGroupTitleDraft(event.target.value)}
+                  inputProps={{ maxLength: 60 }}
+                  fullWidth
+                  size="small"
+                  disabled={groupActionBusy}
+                />
+                <Button
+                  variant="outlined"
+                  onClick={renameGroup}
+                  disabled={groupActionBusy || !groupTitleDraft.trim() || groupTitleDraft.trim() === selectedConversation?.title}
+                >
+                  Save
+                </Button>
+              </Stack>
+            )}
+            <Typography variant="subtitle2">Members ({selectedGroupMembers.length})</Typography>
+            <List disablePadding>
+              {selectedGroupMembers.map((member) => (
+                <ListItemButton key={member.user_id} disableRipple sx={{ px: 0, cursor: "default" }}>
+                  <ListItemAvatar>
+                    <ProfileAvatar profile={visibleProfileFor(member, userBlocks, profile.id)} sx={{ width: 36, height: 36 }} />
+                  </ListItemAvatar>
+                  <ListItemText
+                    primary={member.user_id === profile.id ? (member.display_name || "You") : (member.display_name || "@" + member.username)}
+                    secondary={"@" + member.username + " · " + (member.role === "owner" ? "Owner" : member.role === "admin" ? "Admin" : "Member")}
+                  />
+                  {canManageGroup && member.role !== "owner" && member.user_id !== profile.id && (
+                    <Stack direction="row" spacing={0.25}>
+                      {myGroupMembership?.role === "owner" && (
+                        <Button
+                          size="small"
+                          onClick={() => performGroupAction("set-role", {
+                            user_id: member.user_id,
+                            role: member.role === "admin" ? "member" : "admin"
+                          })}
+                          disabled={groupActionBusy}
+                        >
+                          {member.role === "admin" ? "Remove admin" : "Make admin"}
+                        </Button>
+                      )}
+                      <Button
+                        size="small"
+                        color="error"
+                        onClick={() => performGroupAction("remove-member", { user_id: member.user_id })}
+                        disabled={groupActionBusy}
+                      >
+                        Remove
+                      </Button>
+                    </Stack>
+                  )}
+                </ListItemButton>
+              ))}
+            </List>
+            {canManageGroup && (
+              <>
+                <Divider />
+                <Typography variant="subtitle2">Add a member</Typography>
+                <Stack direction="row" spacing={1}>
+                  <TextField
+                    label="Username"
+                    value={groupUsername}
+                    onChange={(event) => setGroupUsername(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        addGroupMember();
+                      }
+                    }}
+                    fullWidth
+                    size="small"
+                    disabled={groupActionBusy}
+                  />
+                  <Button variant="outlined" onClick={addGroupMember} disabled={groupActionBusy || !groupUsername.trim()}>
+                    Add
+                  </Button>
+                </Stack>
+              </>
+            )}
+            <Divider />
+            <Button color="error" variant="outlined" onClick={() => performGroupAction("leave")} disabled={groupActionBusy}>
+              Leave group
+            </Button>
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setGroupInfoOpen(false)} disabled={groupActionBusy}>Close</Button>
+        </DialogActions>
+      </Dialog>
+
       <NewMessageDialog
         open={newMessageOpen}
         onClose={() => setNewMessageOpen(false)}
         onStart={startConversation}
+      />
+      <NewGroupDialog
+        open={newGroupOpen}
+        onClose={() => setNewGroupOpen(false)}
+        onCreate={createGroup}
+        currentUser={profile}
+        userBlocks={userBlocks}
       />
 
       <Dialog
@@ -3383,6 +3564,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         open={Boolean(blockMenuAnchor)}
         onClose={() => setBlockMenuAnchor(null)}
       >
+        {isGroupConversation && (
+          <MenuItem onClick={() => { setBlockMenuAnchor(null); setGroupDialogError(""); setGroupInfoOpen(true); }}>
+            Group information
+          </MenuItem>
+        )}
         <MenuItem
           onClick={() => {
             setBlockMenuAnchor(null);
@@ -3392,14 +3578,23 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         >
           Chat moderation
         </MenuItem>
-        <Divider />
-        {blockedByMe ? (
-          <MenuItem onClick={() => requestBlockAction("unblock")}>
-            Unblock @{selectedConversation?.peer?.username || "user"}
-          </MenuItem>
-        ) : (
-          <MenuItem onClick={() => requestBlockAction("block")}>
-            {blockedByPeer ? "Block back @" : "Block @"}{selectedConversation?.peer?.username || "user"}
+        {!isGroupConversation && (
+          <>
+            <Divider />
+            {blockedByMe ? (
+              <MenuItem onClick={() => requestBlockAction("unblock")}>
+                Unblock @{selectedConversation?.peer?.username || "user"}
+              </MenuItem>
+            ) : (
+              <MenuItem onClick={() => requestBlockAction("block")}>
+                {blockedByPeer ? "Block back @" : "Block @"}{selectedConversation?.peer?.username || "user"}
+              </MenuItem>
+            )}
+          </>
+        )}
+        {isGroupConversation && (
+          <MenuItem onClick={() => { setBlockMenuAnchor(null); setGroupDialogError(""); setGroupInfoOpen(true); }}>
+            Leave group…
           </MenuItem>
         )}
       </Menu>
@@ -3454,7 +3649,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             {selectedConversation?.moderation_mode === "unrestricted" ? (
               <>
                 <Alert severity="warning">
-                  AI moderation is off for messages, edits, and photos in this conversation. Either participant can turn it back on at any time.
+                  AI moderation is off for messages, edits, and photos in this conversation. Any active member can turn it back on at any time.
                 </Alert>
                 <Button
                   variant="contained"
@@ -3467,7 +3662,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             ) : selectedConversation?.unrestricted_requested_by === profile.id ? (
               <>
                 <Alert severity="info">
-                  Your request to turn off AI moderation is waiting for @{selectedPeer?.username || "the other participant"} to approve it. The chat remains Protected until they agree.
+                  {isGroupConversation
+                    ? "Your request is waiting for the other active group members. The group remains Protected until everyone accepts."
+                    : "Your request to turn off AI moderation is waiting for @" + (selectedPeer?.username || "the other participant") + " to approve it. The chat remains Protected until they agree."}
                 </Alert>
                 <Button
                   variant="outlined"
@@ -3480,7 +3677,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             ) : selectedConversation?.unrestricted_requested_by ? (
               <>
                 <Alert severity="warning">
-                  @{selectedPeer?.username || "The other participant"} requested to turn off AI moderation. The chat stays Protected unless you accept.
+                  {isGroupConversation
+                    ? "A group member requested to turn off AI moderation. The group stays Protected until every active member accepts."
+                    : "@" + (selectedPeer?.username || "The other participant") + " requested to turn off AI moderation. The chat stays Protected unless you accept."}
                 </Alert>
                 <Button
                   variant="contained"
@@ -3502,7 +3701,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   AI moderation is on. Messages, edits, and photos are checked before they are sent. Protected mode is the default for every conversation.
                 </Alert>
                 <Typography variant="body2" color="text.secondary">
-                  Both participants must agree before AI moderation can be turned off. The other person will receive a request, and the conversation will stay Protected until they accept.
+                  {isGroupConversation
+                    ? "Every active group member must agree before AI moderation can be turned off. The group stays Protected until everyone accepts."
+                    : "Both participants must agree before AI moderation can be turned off. The other person will receive a request, and the conversation will stay Protected until they accept."}
                 </Typography>
                 <Button
                   variant="outlined"
