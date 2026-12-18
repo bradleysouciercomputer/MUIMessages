@@ -94,30 +94,32 @@ Deno.serve(async (request: Request) => {
 
     const peerId = conversation.user_a === userId ? conversation.user_b : conversation.user_a;
 
-    stage = "participant status verification";
-    const { data: participants, error: participantsError } = await admin
-      .from("profiles")
-      .select("id, is_deleted")
-      .in("id", [userId, peerId]);
+    if (action === "request-unrestricted" || action === "accept-unrestricted") {
+      stage = "participant status verification";
+      const { data: participants, error: participantsError } = await admin
+        .from("profiles")
+        .select("id, is_deleted")
+        .in("id", [userId, peerId]);
 
-    if (participantsError) throw participantsError;
-    if (!participants || participants.length !== 2 || participants.some((person: any) => person.is_deleted)) {
-      return jsonResponse(403, { error: "Unrestricted mode isn't available when an account has been deleted." });
-    }
+      if (participantsError) throw participantsError;
+      if (!participants || participants.length !== 2 || participants.some((person: any) => person.is_deleted)) {
+        return jsonResponse(403, { error: "Unrestricted mode isn't available when an account has been deleted." });
+      }
 
-    stage = "block verification";
-    const blockFilter =
-      "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
-      "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
-    const { data: blocks, error: blocksError } = await admin
-      .from("user_blocks")
-      .select("blocker_id")
-      .or(blockFilter)
-      .limit(1);
+      stage = "block verification";
+      const blockFilter =
+        "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
+        "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
+      const { data: blocks, error: blocksError } = await admin
+        .from("user_blocks")
+        .select("blocker_id")
+        .or(blockFilter)
+        .limit(1);
 
-    if (blocksError) throw blocksError;
-    if (blocks?.length) {
-      return jsonResponse(403, { error: "Unrestricted mode can't be changed while either participant has blocked the other." });
+      if (blocksError) throw blocksError;
+      if (blocks?.length) {
+        return jsonResponse(403, { error: "Unrestricted mode can't be changed while either participant has blocked the other." });
+      }
     }
 
     if (action === "request-unrestricted") {
