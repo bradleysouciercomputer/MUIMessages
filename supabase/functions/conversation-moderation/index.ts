@@ -16,7 +16,21 @@ function jsonResponse(status: number, body: Record<string, unknown>) {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || "Unknown error");
+  if (error instanceof Error) return error.message.slice(0, 400);
+  if (error && typeof error === "object") {
+    const item = error as Record<string, unknown>;
+    const details: Record<string, string> = {};
+    for (const key of ["name", "message", "code", "details", "hint", "status", "statusCode"]) {
+      const value = item[key];
+      if (typeof value === "string" || typeof value === "number") {
+        details[key] = String(value).slice(0, 400);
+      }
+    }
+    return Object.keys(details).length
+      ? JSON.stringify(details)
+      : JSON.stringify({ type: "unknown_object_error" });
+  }
+  return String(error || "Unknown error").slice(0, 400);
 }
 
 Deno.serve(async (request: Request) => {
