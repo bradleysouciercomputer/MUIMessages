@@ -1231,7 +1231,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const typingHeartbeatTimerRef = useRef(null);
   const peerTypingTimerRef = useRef(null);
   const typingTimersRef = useRef(new Map());
-  const selectedOfflineTimerRef = useRef(null);
+  const selectedOfflineTimersRef = useRef(new Map());
   const selectedDisconnectTimerRef = useRef(null);
   const typingActiveRef = useRef(false);
   const typingReadyRef = useRef(false);
@@ -1482,6 +1482,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     if (conversationIds.length === 0) {
       setConversations([]);
       setLastMessages({});
+      if (selectedIdRef.current) setSelectedId(null);
       setLoadingConversations(false);
       return;
     }
@@ -1495,6 +1496,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     if (!rows || rows.length === 0) {
       setConversations([]);
       setLastMessages({});
+      if (selectedIdRef.current) setSelectedId(null);
       setLoadingConversations(false);
       return;
     }
@@ -1551,13 +1553,17 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       if (!latestByConversation[message.conversation_id]) latestByConversation[message.conversation_id] = message;
     }
 
-    setConversations(rows.map((row) => {
+    const nextConversations = rows.map((row) => {
       const members = membersByConversation[row.id] || [];
       const peer = row.conversation_type === "direct"
         ? members.find((member) => member.user_id !== profile.id) || null
         : null;
       return { ...row, members, peer };
-    }));
+    });
+    setConversations(nextConversations);
+    if (selectedIdRef.current && !nextConversations.some((item) => item.id === selectedIdRef.current)) {
+      setSelectedId(null);
+    }
     setLastMessages(latestByConversation);
     setLoadingConversations(false);
   }, [profile.id]);
@@ -2035,17 +2041,18 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         selectedDisconnectTimerRef.current = null;
       }
       for (const peerId of peerIds) {
+        const existingTimer = selectedOfflineTimersRef.current.get(peerId);
         if (onlineIds.has(peerId)) {
-          if (selectedOfflineTimerRef.current) clearTimeout(selectedOfflineTimerRef.current);
-          selectedOfflineTimerRef.current = null;
+          if (existingTimer) clearTimeout(existingTimer);
+          selectedOfflineTimersRef.current.delete(peerId);
           setOnlineUsers((current) => current[peerId] === true ? current : { ...current, [peerId]: true });
-        } else {
-          if (selectedOfflineTimerRef.current) clearTimeout(selectedOfflineTimerRef.current);
-          selectedOfflineTimerRef.current = setTimeout(() => {
-            selectedOfflineTimerRef.current = null;
+        } else if (!existingTimer) {
+          const timer = setTimeout(() => {
+            selectedOfflineTimersRef.current.delete(peerId);
             if (!active) return;
             setOnlineUsers((current) => current[peerId] === false ? current : { ...current, [peerId]: false });
           }, 1400);
+          selectedOfflineTimersRef.current.set(peerId, timer);
         }
       }
     };
@@ -2054,6 +2061,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       const senderId = payload?.user_id;
       if (!active || !senderId || senderId === profile.id) return;
       if (!(selectedConversation?.members || []).some((member) => member.user_id === senderId)) return;
+      if (userBlocks.some((block) =>
+        (block.blocker_id === profile.id && block.blocked_id === senderId) ||
+        (block.blocker_id === senderId && block.blocked_id === profile.id)
+      )) return;
 
       if (payload.typing === true) {
         setTypingUserIds((current) => current.includes(senderId) ? current : [...current, senderId]);
@@ -2172,10 +2183,8 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
         clearTimeout(peerTypingTimerRef.current);
         peerTypingTimerRef.current = null;
       }
-      if (selectedOfflineTimerRef.current) {
-        clearTimeout(selectedOfflineTimerRef.current);
-        selectedOfflineTimerRef.current = null;
-      }
+      selectedOfflineTimersRef.current.forEach((timer) => clearTimeout(timer));
+      selectedOfflineTimersRef.current.clear();
       if (selectedDisconnectTimerRef.current) {
         clearTimeout(selectedDisconnectTimerRef.current);
         selectedDisconnectTimerRef.current = null;
@@ -2895,7 +2904,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                         secondary={
                           isGroup
                             ? (members.length + " members") + (lastMessage
-                                ? " · " + (lastMessage.sender_id === profile.id ? "You: " : (members.find((m) => m.user_id === lastMessage.sender_id)?.display_name || "Member") + ": ") + messagePreview(lastMessage)
+                                ? " · " + (lastMessage.sender_id === profile.id ? "You: " : (visibleProfileFor(members.find((m) => m.user_id === lastMessage.sender_id), userBlocks, profile.id)?.display_name ||
+                                  visibleProfileFor(members.find((m) => m.user_id === lastMessage.sender_id), userBlocks, profile.id)?.username ||
+                                  "Member") + ": ") + messagePreview(lastMessage)
                                 : "")
                             : peer?.is_deleted
                               ? "Account deleted" + (lastMessage ? " · " + (lastMessage.sender_id === profile.id ? "You: " : "") + messagePreview(lastMessage) : "")
@@ -2961,8 +2972,8 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                     {isGroupConversation
                       ? (peerTyping
                           ? (typingUserIds.length === 1
-                              ? ((selectedGroupMembers.find((member) => member.user_id === typingUserIds[0])?.display_name ||
-                                  selectedGroupMembers.find((member) => member.user_id === typingUserIds[0])?.username ||
+                              ? ((visibleProfileFor(selectedGroupMembers.find((member) => member.user_id === typingUserIds[0]), userBlocks, profile.id)?.display_name ||
+                                  visibleProfileFor(selectedGroupMembers.find((member) => member.user_id === typingUserIds[0]), userBlocks, profile.id)?.username ||
                                   "Someone") + " is typing…")
                               : typingUserIds.length + " people are typing…")
                           : selectedGroupMembers.length + " members")
