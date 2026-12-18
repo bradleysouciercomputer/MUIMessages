@@ -2884,3 +2884,9 @@ drop trigger if exists handle_deleted_profile_group_memberships on public.profil
 create trigger handle_deleted_profile_group_memberships
   after update of is_deleted on public.profiles
   for each row execute function private.handle_deleted_profile_group_memberships();
+
+
+-- Group photo writes are performed only by upload-group-photo after AI image
+-- moderation. Browsers can download through membership-scoped SELECT only.
+drop policy if exists "Group owners can upload group photos" on storage.objects;
+drop policy if exists "Group owners can delete group photos" on storage.objects;
