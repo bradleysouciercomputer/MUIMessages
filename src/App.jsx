@@ -3431,45 +3431,60 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
             )}
             <Typography variant="subtitle2">Members ({selectedGroupMembers.length})</Typography>
             <List disablePadding>
-              {selectedGroupMembers.map((member) => (
-                <ListItemButton key={member.user_id} disableRipple sx={{ px: 0, cursor: "default" }}>
-                  <ListItemAvatar>
-                    <PresenceAvatar
-                      profile={visibleProfileFor(member, userBlocks, profile.id)}
-                      online={Boolean(member.user_id !== profile.id && !member.is_deleted && onlineUsers[member.user_id])}
-                      sx={{ width: 36, height: 36 }}
+              {selectedGroupMembers.map((member) => {
+                const visibleMember = visibleProfileFor(member, userBlocks, profile.id);
+                const memberBlocked = userBlocks.some((block) =>
+                  (block.blocker_id === profile.id && block.blocked_id === member.user_id) ||
+                  (block.blocker_id === member.user_id && block.blocked_id === profile.id)
+                );
+                const memberName = member.user_id === profile.id
+                  ? (member.display_name || "You")
+                  : visibleMember?.detailsHidden
+                    ? "@" + (visibleMember.username || "user")
+                    : (visibleMember?.display_name || (visibleMember?.username ? "@" + visibleMember.username : "Member"));
+                return (
+                  <ListItemButton key={member.user_id} disableRipple sx={{ px: 0, cursor: "default" }}>
+                    <ListItemAvatar>
+                      <PresenceAvatar
+                        profile={visibleMember}
+                        online={Boolean(member.user_id !== profile.id && !member.is_deleted && !memberBlocked && onlineUsers[member.user_id])}
+                        sx={{ width: 36, height: 36 }}
+                      />
+                    </ListItemAvatar>
+                    <ListItemText
+                      primary={memberName}
+                      secondary={"@" + member.username + " · " + (member.role === "owner" ? "Owner" : member.role === "admin" ? "Admin" : "Member")}
                     />
-                  </ListItemAvatar>
-                  <ListItemText
-                    primary={member.user_id === profile.id ? (member.display_name || "You") : (member.display_name || "@" + member.username)}
-                    secondary={"@" + member.username + " · " + (member.role === "owner" ? "Owner" : member.role === "admin" ? "Admin" : "Member")}
-                  />
-                  {canManageGroup && member.role !== "owner" && member.user_id !== profile.id && (
-                    <Stack direction="row" spacing={0.25} useFlexGap sx={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
-                      {myGroupMembership?.role === "owner" && (
+                    {canManageGroup &&
+                      member.role !== "owner" &&
+                      member.user_id !== profile.id &&
+                      (myGroupMembership?.role === "owner" || member.role === "member") && (
+                      <Stack direction="row" spacing={0.25} useFlexGap sx={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+                        {myGroupMembership?.role === "owner" && (
+                          <Button
+                            size="small"
+                            onClick={() => performGroupAction("set-role", {
+                              user_id: member.user_id,
+                              role: member.role === "admin" ? "member" : "admin"
+                            })}
+                            disabled={groupActionBusy}
+                          >
+                            {member.role === "admin" ? "Remove admin" : "Make admin"}
+                          </Button>
+                        )}
                         <Button
                           size="small"
-                          onClick={() => performGroupAction("set-role", {
-                            user_id: member.user_id,
-                            role: member.role === "admin" ? "member" : "admin"
-                          })}
+                          color="error"
+                          onClick={() => performGroupAction("remove-member", { user_id: member.user_id })}
                           disabled={groupActionBusy}
                         >
-                          {member.role === "admin" ? "Remove admin" : "Make admin"}
+                          Remove
                         </Button>
-                      )}
-                      <Button
-                        size="small"
-                        color="error"
-                        onClick={() => performGroupAction("remove-member", { user_id: member.user_id })}
-                        disabled={groupActionBusy}
-                      >
-                        Remove
-                      </Button>
-                    </Stack>
-                  )}
-                </ListItemButton>
-              ))}
+                      </Stack>
+                    )}
+                  </ListItemButton>
+                );
+              })}
             </List>
             {canManageGroup && (
               <>
