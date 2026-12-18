@@ -148,40 +148,58 @@ Deno.serve(async (request: Request) => {
     }
 
     stage = "conversation authorization";
-    const { data: conversation, error: conversationError } = await userSupabase
+    const { data: conversation, error: conversationError } = await admin
       .from("conversations")
-      .select("id, user_a, user_b")
+      .select("id, conversation_type")
       .eq("id", conversationId)
       .maybeSingle();
 
     if (conversationError) throw conversationError;
-    if (!conversation || (conversation.user_a !== userId && conversation.user_b !== userId)) {
+    if (!conversation) {
       return jsonResponse(403, { error: "You don't have access to this conversation." });
     }
 
-    const peerId = conversation.user_a === userId ? conversation.user_b : conversation.user_a;
-    const { data: profiles, error: profilesError } = await userSupabase
-      .from("profiles")
-      .select("id, is_deleted")
-      .in("id", [userId, peerId]);
+    const { data: memberships, error: membershipError } = await admin
+      .from("conversation_members")
+      .select("user_id")
+      .eq("conversation_id", conversationId)
+      .is("left_at", null);
 
-    if (profilesError) throw profilesError;
-    if (!profiles || profiles.length !== 2 || profiles.some((profile) => profile.is_deleted)) {
-      return jsonResponse(403, { error: "Photos can't be sent to or from a deleted account." });
+    if (membershipError) throw membershipError;
+    const memberIds = [...new Set((memberships || []).map((item: any) => item.user_id))];
+    if (!memberIds.includes(userId)) {
+      return jsonResponse(403, { error: "You don't have access to this conversation." });
     }
 
-    const blockFilter =
-      "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
-      "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
-    const { data: blocks, error: blocksError } = await userSupabase
-      .from("user_blocks")
-      .select("blocker_id")
-      .or(blockFilter)
-      .limit(1);
+    const { data: profiles, error: profilesError } = await admin
+      .from("profiles")
+      .select("id, is_deleted")
+      .in("id", memberIds);
 
-    if (blocksError) throw blocksError;
-    if (blocks?.length) {
-      return jsonResponse(403, { error: "Messaging is unavailable in this conversation." });
+    if (profilesError) throw profilesError;
+    if (!profiles || profiles.length !== memberIds.length || profiles.some((person: any) => person.is_deleted)) {
+      return jsonResponse(403, { error: "Photos can't be sent in a conversation with a deleted account." });
+    }
+
+    if (conversation.conversation_type === "direct") {
+      const peerId = memberIds.find((id) => id !== userId);
+      if (!peerId || memberIds.length !== 2) {
+        return jsonResponse(403, { error: "This direct conversation could not be verified." });
+      }
+
+      const blockFilter =
+        "and(blocker_id.eq." + userId + ",blocked_id.eq." + peerId +
+        "),and(blocker_id.eq." + peerId + ",blocked_id.eq." + userId + ")";
+      const { data: blocks, error: blocksError } = await admin
+        .from("user_blocks")
+        .select("blocker_id")
+        .or(blockFilter)
+        .limit(1);
+
+      if (blocksError) throw blocksError;
+      if (blocks?.length) {
+        return jsonResponse(403, { error: "Messaging is unavailable in this conversation." });
+      }
     }
 
     stage = "photo storage";
