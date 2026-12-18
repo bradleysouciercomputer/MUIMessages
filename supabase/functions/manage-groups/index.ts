@@ -42,6 +42,8 @@ function safeError(error: unknown): string {
     "Choose a valid group role.",
     "Only the owner can change administrator roles.",
     "That group member could not be updated.",
+    "Only the group owner can change the group photo.",
+    "The group photo path is invalid.",
   ];
   return allowed.find((item) => message.includes(item)) || "The group action could not be completed. Please refresh and try again.";
 }
@@ -109,8 +111,43 @@ Deno.serve(async (request: Request) => {
       }
       rpcName = "set_group_member_role";
       rpcArgs = { p_conversation_id: conversationId, p_actor_id: userId, p_target_id: body.user_id, p_role: body.role };
+    } else if (action === "set-photo") {
+      if (body.photo_path !== null && typeof body.photo_path !== "string") {
+        return jsonResponse(400, { error: "The group photo path is invalid." });
+      }
+      const photoPath = body.photo_path;
+      if (typeof photoPath === "string") {
+        const expectedPath = new RegExp(
+          "^" + conversationId + "/" + userId + "/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.jpg$",
+          "i",
+        );
+        if (!expectedPath.test(photoPath)) {
+          return jsonResponse(400, { error: "The group photo path is invalid." });
+        }
+        const filename = photoPath.slice(photoPath.lastIndexOf("/") + 1);
+        const { data: objects, error: listError } = await admin.storage
+          .from("group-photos")
+          .list(conversationId + "/" + userId, { search: filename });
+        if (listError) throw listError;
+        if (!(objects || []).some((object: any) => object.name === filename)) {
+          return jsonResponse(404, { error: "The uploaded group photo could not be found. Please try again." });
+        }
+      }
+      rpcName = "update_group_photo";
+      rpcArgs = { p_conversation_id: conversationId, p_actor_id: userId, p_photo_path: photoPath };
     } else {
       return jsonResponse(400, { error: "The group action is invalid." });
+    }
+
+    let photoPathBeforeLeave: string | null = null;
+    if (action === "leave") {
+      const { data: currentGroup, error: currentGroupError } = await admin
+        .from("conversations")
+        .select("photo_path")
+        .eq("id", conversationId)
+        .maybeSingle();
+      if (currentGroupError) throw currentGroupError;
+      photoPathBeforeLeave = currentGroup?.photo_path || null;
     }
 
     const { data, error } = await admin.rpc(rpcName, rpcArgs);
@@ -123,22 +160,50 @@ Deno.serve(async (request: Request) => {
       const createdId = data;
       const { data: conversation, error: fetchError } = await admin
         .from("conversations")
-        .select("id, conversation_type, title, created_by, created_at, moderation_mode")
+        .select("id, conversation_type, title, created_by, created_at, moderation_mode, photo_path")
         .eq("id", createdId)
         .single();
       if (fetchError) throw fetchError;
       return jsonResponse(200, { conversation });
     }
 
-    if (action === "leave") return jsonResponse(200, { success: true });
+    if (action === "leave") {
+      const { data: stillExists, error: existenceError } = await admin
+        .from("conversations")
+        .select("id")
+        .eq("id", conversationId)
+        .maybeSingle();
+      if (existenceError) throw existenceError;
+      if (!stillExists && photoPathBeforeLeave) {
+        const { error: cleanupError } = await admin.storage
+          .from("group-photos")
+          .remove([photoPathBeforeLeave]);
+        if (cleanupError) {
+          console.error("Could not remove the deleted group's photo", cleanupError.message);
+          return jsonResponse(200, { success: true, cleanupWarning: "The group was deleted, but its photo file could not be cleaned up." });
+        }
+      }
+      return jsonResponse(200, { success: true });
+    }
+
+    let cleanupWarning: string | undefined;
+    if (action === "set-photo" && typeof data === "string" && data && data !== body.photo_path) {
+      const { error: cleanupError } = await admin.storage
+        .from("group-photos")
+        .remove([data]);
+      if (cleanupError) {
+        console.error("Could not remove the replaced group photo", cleanupError.message);
+        cleanupWarning = "The photo was updated, but the previous photo file could not be cleaned up.";
+      }
+    }
 
     const { data: conversation, error: fetchError } = await admin
       .from("conversations")
-      .select("id, conversation_type, title, created_by, created_at, moderation_mode, unrestricted_requested_by, unrestricted_requested_at")
+      .select("id, conversation_type, title, created_by, created_at, moderation_mode, unrestricted_requested_by, unrestricted_requested_at, photo_path")
       .eq("id", conversationId)
       .maybeSingle();
     if (fetchError) throw fetchError;
-    return jsonResponse(200, { success: true, conversation });
+    return jsonResponse(200, { success: true, conversation, ...(cleanupWarning ? { cleanupWarning } : {}) });
   } catch (error) {
     console.error("manage-groups failed", error);
     return jsonResponse(500, { error: "The group action couldn't be completed. Please try again." });
