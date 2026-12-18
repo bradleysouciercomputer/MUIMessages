@@ -3063,7 +3063,11 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   </Box>
                 ) : (
                   <>
-                    {messages.map((message) => {
+                    {messages.map((message, messageIndex) => {
+                      const previousMessage = messages[messageIndex - 1];
+                      const firstMessageFromSender = !isGroupConversation ||
+                        messageIndex === 0 ||
+                        previousMessage?.sender_id !== message.sender_id;
                       const ownMessage = message.sender_id === profile.id;
                       const senderMember = selectedGroupMembers.find((member) => member.user_id === message.sender_id);
                       const senderProfile = ownMessage
@@ -3085,12 +3089,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                             width: "100%"
                           }}
                         >
-                          {!ownMessage && (
+                          {!ownMessage && firstMessageFromSender && (
                             <ProfileAvatar
                               profile={senderProfile}
                               avatarUrl={senderAvatarUrl}
                               sx={{ width: 32, height: 32, flexShrink: 0 }}
                             />
+                          )}
+                          {!ownMessage && isGroupConversation && !firstMessageFromSender && (
+                            <Box sx={{ width: 32, flexShrink: 0 }} />
                           )}
                           <Paper
                             elevation={0}
@@ -3105,7 +3112,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                               overflowWrap: "anywhere"
                             }}
                           >
-                            {isGroupConversation && (
+                            {isGroupConversation && firstMessageFromSender && (
                               <Typography variant="caption" sx={{ display: "block", fontWeight: 600, mb: 0.35, opacity: 0.85 }}>
                                 {ownMessage ? "You" : (senderProfile?.display_name || (senderProfile?.username ? "@" + senderProfile.username : "Member"))}
                               </Typography>
@@ -3156,12 +3163,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                               </IconButton>
                             </Tooltip>
                           )}
-                          {ownMessage && (
+                          {ownMessage && firstMessageFromSender && (
                             <ProfileAvatar
                               profile={senderProfile}
                               avatarUrl={senderAvatarUrl}
                               sx={{ width: 32, height: 32, flexShrink: 0 }}
                             />
+                          )}
+                          {ownMessage && isGroupConversation && !firstMessageFromSender && (
+                            <Box sx={{ width: 32, flexShrink: 0 }} />
                           )}
                         </Box>
                       );
@@ -3726,7 +3736,9 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
                   onClick={() => updateConversationModeration("accept-unrestricted")}
                   disabled={moderationBusy || conversationUnavailable}
                 >
-                  {moderationBusy ? "Please wait…" : "Accept and turn off moderation"}
+                  {moderationBusy
+                    ? "Please wait…"
+                    : isGroupConversation ? "Agree to request" : "Accept and turn off moderation"}
                 </Button>
                 <Button
                   onClick={() => updateConversationModeration("decline-unrestricted")}
