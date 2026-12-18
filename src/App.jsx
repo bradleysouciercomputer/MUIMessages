@@ -30,6 +30,8 @@ import {
   Typography
 } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
+import GroupAddOutlinedIcon from "@mui/icons-material/GroupAddOutlined";
+import GroupOutlinedIcon from "@mui/icons-material/GroupOutlined";
 import AddPhotoAlternateOutlinedIcon from "@mui/icons-material/AddPhotoAlternateOutlined";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import ForumOutlinedIcon from "@mui/icons-material/ForumOutlined";
@@ -648,6 +650,135 @@ function NewMessageDialog({ open, onClose, onStart }) {
   );
 }
 
+function NewGroupDialog({ open, onClose, onCreate, currentUser, userBlocks }) {
+  const [title, setTitle] = useState("");
+  const [username, setUsername] = useState("");
+  const [members, setMembers] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) {
+      setTitle("");
+      setUsername("");
+      setMembers([]);
+      setBusy(false);
+      setAdding(false);
+      setError("");
+    }
+  }, [open]);
+
+  async function addMember() {
+    const cleanUsername = username.trim().replace(/^@/, "").toLowerCase();
+    if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
+      setError("Enter a valid username.");
+      return;
+    }
+    if (members.some((member) => member.username === cleanUsername)) {
+      setError("That person is already selected.");
+      return;
+    }
+    setAdding(true);
+    setError("");
+    try {
+      const { data: target, error: targetError } = await supabase
+        .from("profiles")
+        .select("id, username, is_deleted")
+        .eq("username", cleanUsername)
+        .maybeSingle();
+      if (targetError) throw targetError;
+      if (!target || target.is_deleted) throw new Error("We couldn't find an active account with that username.");
+      if (target.id === currentUser.id) throw new Error("You are added to the group automatically.");
+      const blocked = userBlocks.some((item) =>
+        (item.blocker_id === currentUser.id && item.blocked_id === target.id) ||
+        (item.blocker_id === target.id && item.blocked_id === currentUser.id)
+      );
+      if (blocked) throw new Error("You can't add someone who has blocked you or whom you've blocked.");
+      setMembers((current) => [...current, target]);
+      setUsername("");
+    } catch (addError) {
+      setError(addError.message || "That person couldn't be added.");
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    const cleanTitle = title.trim();
+    if (!cleanTitle || cleanTitle.length > 60) {
+      setError("Group names must contain 1–60 characters.");
+      return;
+    }
+    if (members.length < 2) {
+      setError("Add at least two other people to create a group.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await onCreate(cleanTitle, members.map((member) => member.id));
+    } catch (createError) {
+      setError(createError.message || "The group couldn't be created.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="xs">
+      <Box component="form" onSubmit={submit}>
+        <DialogTitle>New group</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2} sx={{ pt: 1 }}>
+            <TextField label="Group name" value={title} onChange={(event) => setTitle(event.target.value)} inputProps={{ maxLength: 60 }} required fullWidth autoFocus />
+            <Divider />
+            <Typography variant="subtitle2">Add people</Typography>
+            <Stack direction="row" spacing={1}>
+              <TextField
+                label="Username"
+                placeholder="username"
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    addMember();
+                  }
+                }}
+                fullWidth
+                size="small"
+              />
+              <Button onClick={addMember} disabled={adding || !username.trim()} variant="outlined">
+                {adding ? <CircularProgress size={20} /> : "Add"}
+              </Button>
+            </Stack>
+            {members.length > 0 && (
+              <Stack spacing={0.75}>
+                <Typography variant="caption" color="text.secondary">{members.length} selected</Typography>
+                {members.map((member) => (
+                  <Stack key={member.id} direction="row" alignItems="center" justifyContent="space-between">
+                    <Typography variant="body2">@{member.username}</Typography>
+                    <Button size="small" color="inherit" onClick={() => setMembers((current) => current.filter((item) => item.id !== member.id))}>Remove</Button>
+                  </Stack>
+                ))}
+              </Stack>
+            )}
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button type="submit" variant="contained" disabled={busy || members.length < 2 || !title.trim()}>
+            {busy ? "Creating…" : "Create group"}
+          </Button>
+        </DialogActions>
+      </Box>
+    </Dialog>
+  );
+}
+
 function ProfileDialog({ open, profile: profileToShow, editable, onClose, onSaved }) {
   const [editing, setEditing] = useState(false);
   const [displayName, setDisplayName] = useState("");
@@ -1006,6 +1137,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [sending, setSending] = useState(false);
   const [newMessageOpen, setNewMessageOpen] = useState(false);
+  const [newGroupOpen, setNewGroupOpen] = useState(false);
+  const [groupInfoOpen, setGroupInfoOpen] = useState(false);
+  const [groupActionBusy, setGroupActionBusy] = useState(false);
+  const [groupDialogError, setGroupDialogError] = useState("");
+  const [groupUsername, setGroupUsername] = useState("");
+  const [groupTitleDraft, setGroupTitleDraft] = useState("");
+  const [typingUserIds, setTypingUserIds] = useState([]);
   const [pageError, setPageError] = useState("");
   const [pageWarning, setPageWarning] = useState("");
   const [peerTyping, setPeerTyping] = useState(false);
@@ -1088,6 +1226,7 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const typingStopTimerRef = useRef(null);
   const typingHeartbeatTimerRef = useRef(null);
   const peerTypingTimerRef = useRef(null);
+  const typingTimersRef = useRef(new Map());
   const selectedOfflineTimerRef = useRef(null);
   const selectedDisconnectTimerRef = useRef(null);
   const typingActiveRef = useRef(false);
@@ -1176,6 +1315,10 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   }, [profile.id]);
 
   const selectedConversation = conversations.find((item) => item.id === selectedId) || null;
+  const isGroupConversation = selectedConversation?.conversation_type === "group";
+  const selectedGroupMembers = selectedConversation?.members || [];
+  const myGroupMembership = selectedGroupMembers.find((member) => member.user_id === profile.id);
+  const canManageGroup = Boolean(myGroupMembership && ["owner", "admin"].includes(myGroupMembership.role));
   const selectedPeer = visibleProfileFor(selectedConversation?.peer, userBlocks, profile.id);
   const profileForDialog = visibleProfileFor(profileDialogProfile, userBlocks, profile.id);
   const ownMessageAvatarUrl = useAvatarUrl(profile.avatar_path);
@@ -1187,9 +1330,14 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
   const blockedByPeer = Boolean(selectedPeerId && userBlocks.some((block) =>
     block.blocker_id === selectedPeerId && block.blocked_id === profile.id
   ));
-  const conversationBlocked = blockedByMe || blockedByPeer;
-  const peerAccountDeleted = Boolean(selectedPeer?.is_deleted);
-  const conversationUnavailable = conversationBlocked || peerAccountDeleted;
+  const conversationBlocked = !isGroupConversation && (blockedByMe || blockedByPeer);
+  const peerAccountDeleted = !isGroupConversation && Boolean(selectedPeer?.is_deleted);
+  const conversationUnavailable = isGroupConversation ? !myGroupMembership : conversationBlocked || peerAccountDeleted;
+  useEffect(() => {
+    setGroupTitleDraft(selectedConversation?.title || "");
+    setGroupDialogError("");
+    setGroupUsername("");
+  }, [selectedId, selectedConversation?.title]);
   const presenceConversationKey = useMemo(() => {
     if (loadingBlocks) return "";
 
@@ -1204,14 +1352,15 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
     );
 
     return conversations
-      .filter((conversation) =>
-        conversation.id &&
-        conversation.id !== selectedId &&
-        conversation.peer?.id &&
-        !conversation.peer.is_deleted &&
-        !blockedPeerIds.has(conversation.peer.id)
-      )
-      .map((conversation) => conversation.id + ":" + conversation.peer.id)
+      .filter((conversation) => conversation.id && conversation.id !== selectedId)
+      .map((conversation) => {
+        const peerIds = (conversation.members || [])
+          .filter((member) => member.user_id !== profile.id && !member.is_deleted && !blockedPeerIds.has(member.user_id))
+          .map((member) => member.user_id)
+          .sort();
+        return peerIds.length ? conversation.id + ":" + peerIds.join(",") : null;
+      })
+      .filter(Boolean)
       .sort()
       .join("|");
   }, [conversations, userBlocks, profile.id, loadingBlocks, selectedId]);
@@ -1318,14 +1467,27 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
 
   const refreshConversations = useCallback(async () => {
     setPageError("");
+    const { data: ownMemberships, error: ownMembershipError } = await supabase
+      .from("conversation_members")
+      .select("conversation_id")
+      .eq("user_id", profile.id)
+      .is("left_at", null);
+    if (ownMembershipError) throw ownMembershipError;
+
+    const conversationIds = [...new Set((ownMemberships || []).map((item) => item.conversation_id))];
+    if (conversationIds.length === 0) {
+      setConversations([]);
+      setLastMessages({});
+      setLoadingConversations(false);
+      return;
+    }
+
     const { data: rows, error: conversationError } = await supabase
       .from("conversations")
-      .select("id, user_a, user_b, created_at, moderation_mode, unrestricted_requested_by, unrestricted_requested_at")
-      .or("user_a.eq." + profile.id + ",user_b.eq." + profile.id)
+      .select("id, user_a, user_b, conversation_type, title, created_by, created_at, moderation_mode, unrestricted_requested_by, unrestricted_requested_at")
+      .in("id", conversationIds)
       .order("created_at", { ascending: false });
-
     if (conversationError) throw conversationError;
-
     if (!rows || rows.length === 0) {
       setConversations([]);
       setLastMessages({});
@@ -1333,47 +1495,64 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       return;
     }
 
-    const otherIds = [...new Set(rows.map((row) => row.user_a === profile.id ? row.user_b : row.user_a))];
-    const conversationIds = rows.map((row) => row.id);
-
-    const [profileResult, detailsResult, messageResult] = await Promise.all([
-      supabase.from("profiles").select("id, username, is_deleted").in("id", otherIds),
-      supabase.from("profile_details").select("id, display_name, bio, avatar_path").in("id", otherIds),
-      supabase
-        .from("messages")
+    const ids = rows.map((row) => row.id);
+    const [membersResult, messageResult] = await Promise.all([
+      supabase.from("conversation_members")
+        .select("conversation_id, user_id, role, joined_at")
+        .in("conversation_id", ids)
+        .is("left_at", null)
+        .order("joined_at", { ascending: true }),
+      supabase.from("messages")
         .select("id, conversation_id, sender_id, body, image_path, image_content_type, created_at, edited_at")
-        .in("conversation_id", conversationIds)
+        .in("conversation_id", ids)
         .order("created_at", { ascending: false })
-        .limit(500)
+        .limit(1000)
     ]);
+    if (membersResult.error) throw membersResult.error;
+    if (messageResult.error) throw messageResult.error;
 
+    const memberRows = membersResult.data || [];
+    const otherIds = [...new Set(memberRows.map((item) => item.user_id).filter((id) => id !== profile.id))];
+    const [profileResult, detailsResult] = otherIds.length
+      ? await Promise.all([
+          supabase.from("profiles").select("id, username, is_deleted").in("id", otherIds),
+          supabase.from("profile_details").select("id, display_name, bio, avatar_path").in("id", otherIds)
+        ])
+      : [{ data: [], error: null }, { data: [], error: null }];
     if (profileResult.error) throw profileResult.error;
     if (detailsResult.error) throw detailsResult.error;
-    if (messageResult.error) throw messageResult.error;
 
     const profileById = new Map((profileResult.data || []).map((item) => [item.id, item]));
     const detailsById = new Map((detailsResult.data || []).map((item) => [item.id, item]));
+    const membersByConversation = {};
+    for (const membership of memberRows) {
+      const identity = membership.user_id === profile.id ? profile : profileById.get(membership.user_id);
+      if (!identity) continue;
+      const details = membership.user_id === profile.id ? profile : detailsById.get(membership.user_id);
+      const member = {
+        ...identity,
+        ...(identity.is_deleted ? {} : (details || {})),
+        id: membership.user_id,
+        user_id: membership.user_id,
+        role: membership.role,
+        joined_at: membership.joined_at,
+        detailsHidden: !identity.is_deleted && membership.user_id !== profile.id && !details
+      };
+      if (!membersByConversation[membership.conversation_id]) membersByConversation[membership.conversation_id] = [];
+      membersByConversation[membership.conversation_id].push(member);
+    }
+
     const latestByConversation = {};
     for (const message of messageResult.data || []) {
-      if (!latestByConversation[message.conversation_id]) {
-        latestByConversation[message.conversation_id] = message;
-      }
+      if (!latestByConversation[message.conversation_id]) latestByConversation[message.conversation_id] = message;
     }
 
     setConversations(rows.map((row) => {
-      const otherId = row.user_a === profile.id ? row.user_b : row.user_a;
-      const identity = profileById.get(otherId);
-      const details = detailsById.get(otherId);
-      return {
-        ...row,
-        peer: identity
-          ? {
-              ...identity,
-              ...(identity.is_deleted ? {} : (details || {})),
-              detailsHidden: !identity.is_deleted && !details
-            }
-          : null
-      };
+      const members = membersByConversation[row.id] || [];
+      const peer = row.conversation_type === "direct"
+        ? members.find((member) => member.user_id !== profile.id) || null
+        : null;
+      return { ...row, members, peer };
     }));
     setLastMessages(latestByConversation);
     setLoadingConversations(false);
