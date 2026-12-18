@@ -2558,9 +2558,13 @@ function Messages({ profile, onSignOut, onProfileUpdate, colorMode, onToggleColo
       photoSaved = true;
     } catch (error) {
       if (uploadedPath && !photoSaved) {
-        const { error: cleanupError } = await supabase.storage
-          .from(GROUP_PHOTO_BUCKET)
-          .remove([uploadedPath]);
+        const { error: cleanupError } = await supabase.functions.invoke("manage-groups", {
+          body: {
+            action: "cleanup-photo",
+            conversation_id: target.id,
+            photo_path: uploadedPath
+          }
+        });
         if (cleanupError) console.warn("Could not clean up an unused group photo:", cleanupError.message);
       }
       setGroupDialogError((current) => current || error.message || "The group photo couldn't be uploaded.");
