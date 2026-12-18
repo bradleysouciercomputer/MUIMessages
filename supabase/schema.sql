@@ -1578,3 +1578,954 @@ grant execute on function public.update_message_with_moderation_mode(uuid, uuid,
 -- Only the authenticated Edge Function's server-role client may change
 -- conversation moderation preferences. Browser roles remain read-only.
 grant update on table public.conversations to service_role;
+
+
+-- ============================================================================
+-- Group conversations and membership-based authorization.
+-- Existing direct conversations are retained and backfilled as two-member chats.
+-- Groups start Protected and require consent from every active member to become
+-- Unrestricted. Late-added members cannot read history from before joining.
+-- ============================================================================
+
+alter table public.conversations
+  add column if not exists conversation_type text not null default 'direct',
+  add column if not exists title text,
+  add column if not exists created_by uuid references public.profiles(id) on delete set null;
+
+alter table public.conversations alter column user_b drop not null;
+
+update public.conversations
+set created_by = coalesce(created_by, user_a)
+where conversation_type = 'direct' and created_by is null;
+
+alter table public.conversations
+  drop constraint if exists conversations_type_check;
+alter table public.conversations
+  add constraint conversations_type_check
+  check (conversation_type in ('direct', 'group'));
+
+alter table public.conversations
+  drop constraint if exists conversations_type_shape_check;
+alter table public.conversations
+  add constraint conversations_type_shape_check
+  check (
+    (
+      conversation_type = 'direct'
+      and user_a is not null
+      and user_b is not null
+      and user_a < user_b
+      and title is null
+    )
+    or
+    (
+      conversation_type = 'group'
+      and user_a is not null
+      and user_b is null
+      and created_by is not null
+      and title is not null
+      and char_length(btrim(title)) between 1 and 60
+    )
+  );
+
+alter table public.conversations
+  drop constraint if exists conversations_unrestricted_request_check;
+alter table public.conversations
+  add constraint conversations_unrestricted_request_check
+  check (
+    (unrestricted_requested_by is null and unrestricted_requested_at is null)
+    or (
+      unrestricted_requested_by is not null
+      and (
+        (conversation_type = 'direct' and unrestricted_requested_by in (user_a, user_b))
+        or conversation_type = 'group'
+      )
+      and unrestricted_requested_at is not null
+      and moderation_mode = 'protected'
+    )
+  );
+
+create table if not exists public.conversation_members (
+  conversation_id uuid not null references public.conversations(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  role text not null default 'member',
+  joined_at timestamptz not null default now(),
+  left_at timestamptz,
+  added_by uuid references public.profiles(id) on delete set null,
+  primary key (conversation_id, user_id),
+  constraint conversation_members_role_check check (role in ('owner', 'admin', 'member')),
+  constraint conversation_members_leave_time_check check (left_at is null or left_at >= joined_at)
+);
+
+create index if not exists conversation_members_user_active_idx
+  on public.conversation_members(user_id, conversation_id)
+  where left_at is null;
+create index if not exists conversation_members_conversation_active_idx
+  on public.conversation_members(conversation_id, joined_at)
+  where left_at is null;
+
+insert into public.conversation_members (conversation_id, user_id, role, joined_at)
+select c.id, participant.user_id, 'member', c.created_at
+from public.conversations c
+cross join lateral (values (c.user_a), (c.user_b)) as participant(user_id)
+where c.conversation_type = 'direct'
+  and participant.user_id is not null
+on conflict (conversation_id, user_id) do nothing;
+
+alter table public.conversation_members enable row level security;
+revoke all on public.conversation_members from public, anon, authenticated;
+grant select on public.conversation_members to authenticated;
+grant select, insert, update, delete on public.conversation_members to service_role;
+
+create schema if not exists private authorization postgres;
+revoke all on schema private from public, anon, authenticated;
+grant usage on schema private to authenticated;
+
+create or replace function private.is_conversation_member(p_conversation_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $function$
+  select exists (
+    select 1
+    from public.conversation_members cm
+    join public.profiles p on p.id = cm.user_id
+    where cm.conversation_id = p_conversation_id
+      and cm.user_id = (select auth.uid())
+      and cm.left_at is null
+      and p.is_deleted = false
+  );
+$function$;
+revoke all on function private.is_conversation_member(uuid) from public, anon, authenticated;
+grant execute on function private.is_conversation_member(uuid) to authenticated;
+
+create or replace function private.can_read_conversation_message(
+  p_conversation_id uuid,
+  p_message_created_at timestamptz
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $function$
+  select exists (
+    select 1
+    from public.conversation_members cm
+    join public.profiles viewer
+      on viewer.id = (select auth.uid())
+     and viewer.is_deleted = false
+    where cm.conversation_id = p_conversation_id
+      and cm.user_id = (select auth.uid())
+      and cm.left_at is null
+      and cm.joined_at <= p_message_created_at
+  );
+$function$;
+revoke all on function private.can_read_conversation_message(uuid, timestamptz) from public, anon, authenticated;
+grant execute on function private.can_read_conversation_message(uuid, timestamptz) to authenticated;
+
+drop policy if exists "Conversation members can view their conversations" on public.conversations;
+drop policy if exists "Active conversation members can view conversations" on public.conversations;
+create policy "Active conversation members can view conversations"
+  on public.conversations for select to authenticated
+  using (private.is_conversation_member(id));
+
+drop policy if exists "Users can start conversations they belong to" on public.conversations;
+drop policy if exists "Users can start protected conversations they belong to" on public.conversations;
+drop policy if exists "Users can start protected direct conversations" on public.conversations;
+create policy "Users can start protected direct conversations"
+  on public.conversations for insert to authenticated
+  with check (
+    conversation_type = 'direct'
+    and user_a is not null
+    and user_b is not null
+    and ((select auth.uid()) = user_a or (select auth.uid()) = user_b)
+    and exists (
+      select 1 from public.profiles a
+      where a.id = conversations.user_a and a.is_deleted = false
+    )
+    and exists (
+      select 1 from public.profiles b
+      where b.id = conversations.user_b and b.is_deleted = false
+    )
+    and not exists (
+      select 1 from public.user_blocks b
+      where (b.blocker_id = user_a and b.blocked_id = user_b)
+         or (b.blocker_id = user_b and b.blocked_id = user_a)
+    )
+    and moderation_mode = 'protected'
+    and unrestricted_requested_by is null
+    and unrestricted_requested_at is null
+    and created_by is null
+    and title is null
+  );
+
+create or replace function private.seed_direct_conversation_members()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $function$
+begin
+  if new.conversation_type = 'direct' then
+    insert into public.conversation_members(conversation_id, user_id, role, joined_at)
+    values
+      (new.id, new.user_a, 'member', new.created_at),
+      (new.id, new.user_b, 'member', new.created_at)
+    on conflict (conversation_id, user_id) do nothing;
+  end if;
+  return new;
+end;
+$function$;
+revoke all on function private.seed_direct_conversation_members() from public, anon, authenticated;
+drop trigger if exists seed_direct_conversation_members on public.conversations;
+create trigger seed_direct_conversation_members
+  after insert on public.conversations
+  for each row execute function private.seed_direct_conversation_members();
+
+drop policy if exists "Active group members can view active roster" on public.conversation_members;
+create policy "Active group members can view active roster"
+  on public.conversation_members for select to authenticated
+  using (left_at is null and private.is_conversation_member(conversation_id));
+
+drop policy if exists "Conversation members can view messages" on public.messages;
+drop policy if exists "Active conversation members can view messages" on public.messages;
+drop policy if exists "Active members can view messages from their membership period" on public.messages;
+create policy "Active members can view messages from their membership period"
+  on public.messages for select to authenticated
+  using (private.can_read_conversation_message(conversation_id, created_at));
+
+drop policy if exists "Conversation members can view read receipts" on public.conversation_reads;
+create policy "Conversation members can view read receipts"
+  on public.conversation_reads for select to authenticated
+  using (private.is_conversation_member(conversation_id));
+
+drop policy if exists "Users can create their own read receipts" on public.conversation_reads;
+create policy "Users can create their own read receipts"
+  on public.conversation_reads for insert to authenticated
+  with check (user_id = (select auth.uid()) and private.is_conversation_member(conversation_id));
+
+drop policy if exists "Users can update their own read receipts" on public.conversation_reads;
+create policy "Users can update their own read receipts"
+  on public.conversation_reads for update to authenticated
+  using (user_id = (select auth.uid()) and private.is_conversation_member(conversation_id))
+  with check (user_id = (select auth.uid()) and private.is_conversation_member(conversation_id));
+
+drop policy if exists "Users can edit their own messages" on public.messages;
+create policy "Users can edit their own messages"
+  on public.messages for update to authenticated
+  using (sender_id = (select auth.uid()) and private.is_conversation_member(conversation_id))
+  with check (sender_id = (select auth.uid()) and private.is_conversation_member(conversation_id));
+
+drop policy if exists "Users can delete their own messages" on public.messages;
+drop policy if exists "Users can delete their own visible messages" on public.messages;
+create policy "Users can delete their own visible messages"
+  on public.messages for delete to authenticated
+  using (sender_id = (select auth.uid()) and private.can_read_conversation_message(conversation_id, created_at));
+
+drop policy if exists "Conversation participants can view message photos" on storage.objects;
+create policy "Conversation participants can view message photos"
+  on storage.objects for select to authenticated
+  using (
+    bucket_id = 'message-photos'
+    and exists (
+      select 1 from public.messages m
+      where m.image_path = objects.name
+        and private.can_read_conversation_message(m.conversation_id, m.created_at)
+    )
+  );
+
+drop policy if exists "Users can delete their own message photos" on storage.objects;
+create policy "Users can delete their own message photos"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'message-photos'
+    and (storage.foldername(objects.name))[2] = (select auth.uid())::text
+    and exists (
+      select 1 from public.messages m
+      where m.image_path = objects.name
+        and private.can_read_conversation_message(m.conversation_id, m.created_at)
+    )
+  );
+
+create or replace function private.can_access_conversation_presence()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $function$
+  select exists (
+    select 1
+    from public.conversations c
+    join public.conversation_members cm
+      on cm.conversation_id = c.id
+     and cm.user_id = (select auth.uid())
+     and cm.left_at is null
+    join public.profiles viewer
+      on viewer.id = (select auth.uid())
+     and viewer.is_deleted = false
+    where ('conversation:' || c.id::text) = (select realtime.topic())
+      and (
+        c.conversation_type = 'group'
+        or not exists (
+          select 1
+          from public.conversation_members peer
+          join public.user_blocks b
+            on (b.blocker_id = viewer.id and b.blocked_id = peer.user_id)
+            or (b.blocker_id = peer.user_id and b.blocked_id = viewer.id)
+          where peer.conversation_id = c.id
+            and peer.left_at is null
+            and peer.user_id <> viewer.id
+        )
+      )
+  );
+$function$;
+revoke all on function private.can_access_conversation_presence() from public, anon, authenticated;
+grant execute on function private.can_access_conversation_presence() to authenticated;
+
+drop policy if exists "Conversation members can receive typing presence" on realtime.messages;
+drop policy if exists "Conversation members can send typing presence" on realtime.messages;
+drop policy if exists "Conversation members can receive live status and typing" on realtime.messages;
+drop policy if exists "Conversation members can send live status and typing" on realtime.messages;
+create policy "Conversation members can receive live status and typing"
+  on realtime.messages for select to authenticated
+  using (extension in ('presence', 'broadcast') and private.can_access_conversation_presence());
+create policy "Conversation members can send live status and typing"
+  on realtime.messages for insert to authenticated
+  with check (extension in ('presence', 'broadcast') and private.can_access_conversation_presence());
+
+create table if not exists public.conversation_moderation_consents (
+  conversation_id uuid not null references public.conversations(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  accepted_at timestamptz not null default now(),
+  primary key (conversation_id, user_id)
+);
+alter table public.conversation_moderation_consents enable row level security;
+revoke all on public.conversation_moderation_consents from public, anon, authenticated;
+grant select, insert, update, delete on public.conversation_moderation_consents to service_role;
+
+grant select on public.profiles to service_role;
+grant select on public.user_blocks to service_role;
+grant select, insert, update, delete on public.conversations to service_role;
+grant select, insert, update, delete on public.messages to service_role;
+
+create or replace function public.insert_message_with_moderation_mode(
+  p_conversation_id uuid,
+  p_sender_id uuid,
+  p_body text,
+  p_image_path text,
+  p_image_content_type text,
+  p_expected_moderation_mode text
+)
+returns setof public.messages
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_conversation public.conversations%rowtype;
+  v_message public.messages%rowtype;
+begin
+  select * into v_conversation
+  from public.conversations c
+  where c.id = p_conversation_id
+  for share;
+
+  if not found
+     or v_conversation.moderation_mode <> p_expected_moderation_mode
+     or not exists (
+       select 1 from public.conversation_members cm
+       join public.profiles p on p.id = cm.user_id
+       where cm.conversation_id = p_conversation_id
+         and cm.user_id = p_sender_id
+         and cm.left_at is null
+         and p.is_deleted = false
+     ) then
+    return;
+  end if;
+
+  if v_conversation.conversation_type = 'direct' and exists (
+    select 1
+    from public.conversation_members cm
+    join public.user_blocks b
+      on (b.blocker_id = p_sender_id and b.blocked_id = cm.user_id)
+      or (b.blocker_id = cm.user_id and b.blocked_id = p_sender_id)
+    where cm.conversation_id = p_conversation_id
+      and cm.left_at is null
+      and cm.user_id <> p_sender_id
+  ) then
+    return;
+  end if;
+
+  insert into public.messages(conversation_id, sender_id, body, image_path, image_content_type)
+  values (p_conversation_id, p_sender_id, p_body, p_image_path, p_image_content_type)
+  returning * into v_message;
+
+  return next v_message;
+end;
+$function$;
+
+create or replace function public.update_message_with_moderation_mode(
+  p_message_id uuid,
+  p_sender_id uuid,
+  p_body text,
+  p_expected_moderation_mode text
+)
+returns setof public.messages
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_conversation public.conversations%rowtype;
+  v_conversation_id uuid;
+  v_message_created_at timestamptz;
+  v_joined_at timestamptz;
+  v_message public.messages%rowtype;
+begin
+  select m.conversation_id, m.created_at
+  into v_conversation_id, v_message_created_at
+  from public.messages m
+  where m.id = p_message_id and m.sender_id = p_sender_id;
+  if not found then return; end if;
+
+  select * into v_conversation
+  from public.conversations c
+  where c.id = v_conversation_id
+  for share;
+  if not found or v_conversation.moderation_mode <> p_expected_moderation_mode then return; end if;
+
+  select cm.joined_at into v_joined_at
+  from public.conversation_members cm
+  join public.profiles p on p.id = cm.user_id and p.is_deleted = false
+  where cm.conversation_id = v_conversation_id
+    and cm.user_id = p_sender_id
+    and cm.left_at is null;
+  if not found or v_message_created_at < v_joined_at then return; end if;
+
+  update public.messages set body = p_body
+  where id = p_message_id and sender_id = p_sender_id
+  returning * into v_message;
+  if found then return next v_message; end if;
+end;
+$function$;
+
+revoke all on function public.insert_message_with_moderation_mode(uuid, uuid, text, text, text, text) from public, anon, authenticated;
+revoke all on function public.update_message_with_moderation_mode(uuid, uuid, text, text) from public, anon, authenticated;
+grant execute on function public.insert_message_with_moderation_mode(uuid, uuid, text, text, text, text) to service_role;
+grant execute on function public.update_message_with_moderation_mode(uuid, uuid, text, text) to service_role;
+
+create or replace function public.create_group_conversation(
+  p_creator_id uuid,
+  p_title text,
+  p_member_ids uuid[]
+)
+returns uuid
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_conversation_id uuid;
+  v_title text := pg_catalog.btrim(coalesce(p_title, ''));
+  v_count integer;
+begin
+  if p_creator_id is null or v_title = '' or pg_catalog.char_length(v_title) > 60 then
+    raise exception 'Enter a group name of 1–60 characters.';
+  end if;
+  if p_member_ids is null or pg_catalog.cardinality(p_member_ids) < 2
+     or pg_catalog.cardinality(p_member_ids) > 49
+     or p_creator_id = any(p_member_ids) then
+    raise exception 'A group needs at least two other people and can have at most 50 members.';
+  end if;
+  if pg_catalog.cardinality(p_member_ids) <> (
+    select count(distinct requested.user_id)
+    from pg_catalog.unnest(p_member_ids) as requested(user_id)
+  ) then
+    raise exception 'A person can only be added once.';
+  end if;
+  if not exists (
+    select 1 from public.profiles p where p.id = p_creator_id and p.is_deleted = false
+  ) then
+    raise exception 'The group creator account is unavailable.';
+  end if;
+  select count(*) into v_count
+  from public.profiles p
+  where p.id = any(p_member_ids) and p.is_deleted = false;
+  if v_count <> pg_catalog.cardinality(p_member_ids) then
+    raise exception 'One or more selected accounts are unavailable.';
+  end if;
+  if exists (
+    select 1 from public.user_blocks b
+    where b.blocker_id in (select pg_catalog.unnest(p_member_ids) union select p_creator_id)
+      and b.blocked_id in (select pg_catalog.unnest(p_member_ids) union select p_creator_id)
+  ) then
+    raise exception 'A group cannot include people who have blocked one another.';
+  end if;
+
+  insert into public.conversations(user_a, user_b, conversation_type, title, created_by, moderation_mode)
+  values (p_creator_id, null, 'group', v_title, p_creator_id, 'protected')
+  returning id into v_conversation_id;
+
+  insert into public.conversation_members(conversation_id, user_id, role, added_by)
+  values (v_conversation_id, p_creator_id, 'owner', p_creator_id);
+  insert into public.conversation_members(conversation_id, user_id, role, added_by)
+  select v_conversation_id, requested.user_id, 'member', p_creator_id
+  from pg_catalog.unnest(p_member_ids) as requested(user_id);
+
+  return v_conversation_id;
+end;
+$function$;
+
+create or replace function public.add_group_member(
+  p_conversation_id uuid,
+  p_actor_id uuid,
+  p_target_id uuid
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_actor_role text;
+  v_member_count integer;
+begin
+  select * into v_group from public.conversations c where c.id = p_conversation_id for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+
+  select cm.role into v_actor_role from public.conversation_members cm
+  where cm.conversation_id = p_conversation_id and cm.user_id = p_actor_id and cm.left_at is null;
+  if v_actor_role not in ('owner', 'admin') or v_actor_role is null then
+    raise exception 'Only group owners and admins can add members.';
+  end if;
+
+  if p_target_id is null or p_target_id = p_actor_id then raise exception 'Choose another person to add.'; end if;
+  if not exists (select 1 from public.profiles p where p.id = p_target_id and p.is_deleted = false) then
+    raise exception 'That account is unavailable.';
+  end if;
+  if exists (
+    select 1 from public.conversation_members cm
+    where cm.conversation_id = p_conversation_id and cm.user_id = p_target_id and cm.left_at is null
+  ) then raise exception 'That person is already in this group.'; end if;
+
+  select count(*) into v_member_count from public.conversation_members cm
+  where cm.conversation_id = p_conversation_id and cm.left_at is null;
+  if v_member_count >= 50 then raise exception 'This group has reached the 50-member limit.'; end if;
+
+  if exists (
+    select 1 from public.conversation_members cm
+    join public.user_blocks b
+      on (b.blocker_id = p_target_id and b.blocked_id = cm.user_id)
+      or (b.blocker_id = cm.user_id and b.blocked_id = p_target_id)
+    where cm.conversation_id = p_conversation_id and cm.left_at is null and cm.user_id <> p_target_id
+  ) then
+    raise exception 'That person cannot be added because they have blocked or been blocked by a current group member.';
+  end if;
+
+  insert into public.conversation_members(conversation_id, user_id, role, joined_at, left_at, added_by)
+  values (p_conversation_id, p_target_id, 'member', pg_catalog.now(), null, p_actor_id)
+  on conflict (conversation_id, user_id) do update
+    set role='member', joined_at=excluded.joined_at, left_at=null, added_by=excluded.added_by
+    where public.conversation_members.left_at is not null;
+
+  update public.conversations
+  set moderation_mode='protected', unrestricted_requested_by=null, unrestricted_requested_at=null
+  where id=p_conversation_id;
+  delete from public.conversation_moderation_consents where conversation_id=p_conversation_id;
+end;
+$function$;
+
+create or replace function public.remove_group_member(
+  p_conversation_id uuid,
+  p_actor_id uuid,
+  p_target_id uuid
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_actor_role text;
+  v_target_role text;
+begin
+  select * into v_group from public.conversations c where c.id=p_conversation_id for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+
+  select cm.role into v_actor_role from public.conversation_members cm
+  where cm.conversation_id=p_conversation_id and cm.user_id=p_actor_id and cm.left_at is null;
+  select cm.role into v_target_role from public.conversation_members cm
+  where cm.conversation_id=p_conversation_id and cm.user_id=p_target_id and cm.left_at is null;
+
+  if v_target_role is null then raise exception 'That person is not an active group member.'; end if;
+  if p_actor_id=p_target_id then raise exception 'Use Leave group to remove yourself.'; end if;
+  if v_target_role='owner' then raise exception 'The group owner cannot be removed.'; end if;
+  if v_actor_role='admin' and v_target_role <> 'member' then raise exception 'Admins can only remove regular members.'; end if;
+  if v_actor_role not in ('owner','admin') or v_actor_role is null then
+    raise exception 'Only group owners and admins can remove members.';
+  end if;
+
+  update public.conversation_members set left_at=pg_catalog.now()
+  where conversation_id=p_conversation_id and user_id=p_target_id and left_at is null;
+  update public.conversations
+  set moderation_mode='protected', unrestricted_requested_by=null, unrestricted_requested_at=null
+  where id=p_conversation_id;
+  delete from public.conversation_moderation_consents where conversation_id=p_conversation_id;
+end;
+$function$;
+
+create or replace function public.leave_group(
+  p_conversation_id uuid,
+  p_user_id uuid
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_role text;
+  v_new_owner uuid;
+begin
+  select * into v_group from public.conversations c where c.id=p_conversation_id for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+  select cm.role into v_role from public.conversation_members cm
+  where cm.conversation_id=p_conversation_id and cm.user_id=p_user_id and cm.left_at is null;
+  if v_role is null then raise exception 'You are no longer a member of this group.'; end if;
+
+  if v_role='owner' then
+    select cm.user_id into v_new_owner
+    from public.conversation_members cm
+    join public.profiles p on p.id=cm.user_id and p.is_deleted=false
+    where cm.conversation_id=p_conversation_id and cm.left_at is null and cm.user_id<>p_user_id
+    order by cm.joined_at, cm.user_id limit 1;
+
+    if v_new_owner is null then
+      delete from public.conversations where id=p_conversation_id;
+      return;
+    end if;
+
+    update public.conversation_members set role='owner'
+    where conversation_id=p_conversation_id and user_id=v_new_owner and left_at is null;
+    update public.conversations set created_by=v_new_owner where id=p_conversation_id;
+  end if;
+
+  update public.conversation_members set left_at=pg_catalog.now()
+  where conversation_id=p_conversation_id and user_id=p_user_id and left_at is null;
+  update public.conversations
+  set moderation_mode='protected', unrestricted_requested_by=null, unrestricted_requested_at=null
+  where id=p_conversation_id;
+  delete from public.conversation_moderation_consents where conversation_id=p_conversation_id;
+end;
+$function$;
+
+create or replace function public.update_group_title(
+  p_conversation_id uuid,
+  p_actor_id uuid,
+  p_title text
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_title text := pg_catalog.btrim(coalesce(p_title, ''));
+  v_role text;
+begin
+  select * into v_group from public.conversations c where c.id=p_conversation_id for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+  if v_title='' or pg_catalog.char_length(v_title)>60 then raise exception 'Group names must contain 1–60 characters.'; end if;
+
+  select cm.role into v_role from public.conversation_members cm
+  where cm.conversation_id=p_conversation_id and cm.user_id=p_actor_id and cm.left_at is null;
+  if v_role not in ('owner','admin') or v_role is null then raise exception 'Only group owners and admins can rename a group.'; end if;
+
+  update public.conversations set title=v_title where id=p_conversation_id;
+end;
+$function$;
+
+create or replace function public.set_group_member_role(
+  p_conversation_id uuid,
+  p_actor_id uuid,
+  p_target_id uuid,
+  p_role text
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_group public.conversations%rowtype;
+  v_actor_role text;
+begin
+  select * into v_group from public.conversations c where c.id=p_conversation_id for update;
+  if not found or v_group.conversation_type <> 'group' then raise exception 'The group could not be found.'; end if;
+  if p_role not in ('admin','member') then raise exception 'Choose a valid group role.'; end if;
+
+  select cm.role into v_actor_role from public.conversation_members cm
+  where cm.conversation_id=p_conversation_id and cm.user_id=p_actor_id and cm.left_at is null;
+  if v_actor_role <> 'owner' or v_actor_role is null then raise exception 'Only the owner can change administrator roles.'; end if;
+
+  update public.conversation_members set role=p_role
+  where conversation_id=p_conversation_id and user_id=p_target_id and left_at is null and role<>'owner';
+  if not found then raise exception 'That group member could not be updated.'; end if;
+end;
+$function$;
+
+revoke all on function public.create_group_conversation(uuid, text, uuid[]) from public, anon, authenticated;
+revoke all on function public.add_group_member(uuid, uuid, uuid) from public, anon, authenticated;
+revoke all on function public.remove_group_member(uuid, uuid, uuid) from public, anon, authenticated;
+revoke all on function public.leave_group(uuid, uuid) from public, anon, authenticated;
+revoke all on function public.update_group_title(uuid, uuid, text) from public, anon, authenticated;
+revoke all on function public.set_group_member_role(uuid, uuid, uuid, text) from public, anon, authenticated;
+grant execute on function public.create_group_conversation(uuid, text, uuid[]) to service_role;
+grant execute on function public.add_group_member(uuid, uuid, uuid) to service_role;
+grant execute on function public.remove_group_member(uuid, uuid, uuid) to service_role;
+grant execute on function public.leave_group(uuid, uuid) to service_role;
+grant execute on function public.update_group_title(uuid, uuid, text) to service_role;
+grant execute on function public.set_group_member_role(uuid, uuid, uuid, text) to service_role;
+
+create or replace function public.request_conversation_unrestricted(
+  p_conversation_id uuid,
+  p_user_id uuid
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_conversation public.conversations%rowtype;
+  v_member_count integer;
+  v_accepted_count integer;
+begin
+  select * into v_conversation from public.conversations c where c.id=p_conversation_id for update;
+  if not found then raise exception 'The conversation could not be found.'; end if;
+  if not exists (
+    select 1 from public.conversation_members cm
+    join public.profiles p on p.id=cm.user_id and p.is_deleted=false
+    where cm.conversation_id=p_conversation_id and cm.user_id=p_user_id and cm.left_at is null
+  ) then raise exception 'You are not an active member of this conversation.'; end if;
+
+  select count(*) into v_member_count
+  from public.conversation_members cm
+  join public.profiles p on p.id=cm.user_id and p.is_deleted=false
+  where cm.conversation_id=p_conversation_id and cm.left_at is null;
+  if v_member_count<2 then raise exception 'At least two active members are required.'; end if;
+
+  if v_conversation.conversation_type='direct' and exists (
+    select 1 from public.conversation_members cm
+    join public.user_blocks b
+      on (b.blocker_id=p_user_id and b.blocked_id=cm.user_id)
+      or (b.blocker_id=cm.user_id and b.blocked_id=p_user_id)
+    where cm.conversation_id=p_conversation_id and cm.left_at is null and cm.user_id<>p_user_id
+  ) then raise exception 'Unrestricted mode cannot be changed while either participant has blocked the other.'; end if;
+
+  if v_conversation.moderation_mode='unrestricted' then
+    return jsonb_build_object('conversation',to_jsonb(v_conversation),'accepted_count',v_member_count,'required_count',v_member_count);
+  end if;
+  if v_conversation.unrestricted_requested_by is not null and v_conversation.unrestricted_requested_by<>p_user_id then
+    raise exception 'There is already an unrestricted-mode request to respond to.';
+  end if;
+
+  if v_conversation.unrestricted_requested_by is null then
+    update public.conversations set unrestricted_requested_by=p_user_id, unrestricted_requested_at=pg_catalog.now()
+    where id=p_conversation_id returning * into v_conversation;
+    delete from public.conversation_moderation_consents where conversation_id=p_conversation_id;
+  else
+    update public.conversations set unrestricted_requested_at=pg_catalog.now()
+    where id=p_conversation_id returning * into v_conversation;
+  end if;
+
+  insert into public.conversation_moderation_consents(conversation_id,user_id)
+  values(p_conversation_id,p_user_id) on conflict(conversation_id,user_id) do nothing;
+
+  select count(*) into v_accepted_count
+  from public.conversation_moderation_consents c
+  join public.conversation_members cm
+    on cm.conversation_id=c.conversation_id and cm.user_id=c.user_id and cm.left_at is null
+  where c.conversation_id=p_conversation_id;
+  return jsonb_build_object('conversation',to_jsonb(v_conversation),'accepted_count',v_accepted_count,'required_count',v_member_count);
+end;
+$function$;
+
+create or replace function public.accept_conversation_unrestricted(
+  p_conversation_id uuid,
+  p_user_id uuid
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_conversation public.conversations%rowtype;
+  v_member_count integer;
+  v_accepted_count integer;
+begin
+  select * into v_conversation from public.conversations c where c.id=p_conversation_id for update;
+  if not found then raise exception 'The conversation could not be found.'; end if;
+  if not exists (
+    select 1 from public.conversation_members cm
+    join public.profiles p on p.id=cm.user_id and p.is_deleted=false
+    where cm.conversation_id=p_conversation_id and cm.user_id=p_user_id and cm.left_at is null
+  ) then raise exception 'You are not an active member of this conversation.'; end if;
+  if v_conversation.moderation_mode='unrestricted' then
+    return jsonb_build_object('conversation',to_jsonb(v_conversation),'accepted_count',0,'required_count',0);
+  end if;
+  if v_conversation.unrestricted_requested_by is null then raise exception 'There is no unrestricted-mode request to accept.'; end if;
+  if v_conversation.unrestricted_requested_by=p_user_id then raise exception 'The person who made the request cannot approve their own request.'; end if;
+
+  select count(*) into v_member_count
+  from public.conversation_members cm
+  join public.profiles p on p.id=cm.user_id and p.is_deleted=false
+  where cm.conversation_id=p_conversation_id and cm.left_at is null;
+
+  if v_conversation.conversation_type='direct' and exists (
+    select 1 from public.conversation_members cm
+    join public.user_blocks b
+      on (b.blocker_id=p_user_id and b.blocked_id=cm.user_id)
+      or (b.blocker_id=cm.user_id and b.blocked_id=p_user_id)
+    where cm.conversation_id=p_conversation_id and cm.left_at is null and cm.user_id<>p_user_id
+  ) then raise exception 'Unrestricted mode cannot be changed while either participant has blocked the other.'; end if;
+
+  insert into public.conversation_moderation_consents(conversation_id,user_id)
+  values(p_conversation_id,p_user_id) on conflict(conversation_id,user_id) do nothing;
+
+  select count(*) into v_accepted_count
+  from public.conversation_moderation_consents c
+  join public.conversation_members cm
+    on cm.conversation_id=c.conversation_id and cm.user_id=c.user_id and cm.left_at is null
+  where c.conversation_id=p_conversation_id;
+
+  if v_accepted_count>=v_member_count then
+    update public.conversations
+    set moderation_mode='unrestricted',unrestricted_requested_by=null,unrestricted_requested_at=null
+    where id=p_conversation_id returning * into v_conversation;
+    delete from public.conversation_moderation_consents where conversation_id=p_conversation_id;
+  else
+    update public.conversations set unrestricted_requested_at=pg_catalog.now()
+    where id=p_conversation_id returning * into v_conversation;
+  end if;
+
+  return jsonb_build_object('conversation',to_jsonb(v_conversation),'accepted_count',v_accepted_count,'required_count',v_member_count);
+end;
+$function$;
+
+create or replace function public.clear_conversation_unrestricted_request(
+  p_conversation_id uuid,
+  p_user_id uuid,
+  p_action text
+)
+returns public.conversations
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_conversation public.conversations%rowtype;
+begin
+  select * into v_conversation from public.conversations c where c.id=p_conversation_id for update;
+  if not found then raise exception 'The conversation could not be found.'; end if;
+  if not exists (
+    select 1 from public.conversation_members cm
+    join public.profiles p on p.id=cm.user_id and p.is_deleted=false
+    where cm.conversation_id=p_conversation_id and cm.user_id=p_user_id and cm.left_at is null
+  ) then raise exception 'You are not an active member of this conversation.'; end if;
+
+  if p_action='cancel' and v_conversation.unrestricted_requested_by<>p_user_id then
+    raise exception 'You do not have an unrestricted-mode request to cancel.';
+  end if;
+  if p_action='decline' and (v_conversation.unrestricted_requested_by is null or v_conversation.unrestricted_requested_by=p_user_id) then
+    raise exception 'There is no request from another member to decline.';
+  end if;
+  if p_action not in ('cancel','decline','protect') then raise exception 'The moderation action is invalid.'; end if;
+
+  update public.conversations
+  set moderation_mode='protected',unrestricted_requested_by=null,unrestricted_requested_at=null
+  where id=p_conversation_id returning * into v_conversation;
+  delete from public.conversation_moderation_consents where conversation_id=p_conversation_id;
+  return v_conversation;
+end;
+$function$;
+
+revoke all on function public.request_conversation_unrestricted(uuid, uuid) from public, anon, authenticated;
+revoke all on function public.accept_conversation_unrestricted(uuid, uuid) from public, anon, authenticated;
+revoke all on function public.clear_conversation_unrestricted_request(uuid, uuid, text) from public, anon, authenticated;
+grant execute on function public.request_conversation_unrestricted(uuid, uuid) to service_role;
+grant execute on function public.accept_conversation_unrestricted(uuid, uuid) to service_role;
+grant execute on function public.clear_conversation_unrestricted_request(uuid, uuid, text) to service_role;
+
+create or replace function private.handle_deleted_profile_group_memberships()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $function$
+declare
+  v_member record;
+  v_new_owner uuid;
+begin
+  if new.is_deleted=true and old.is_deleted=false then
+    for v_member in
+      select c.id as conversation_id,cm.role
+      from public.conversation_members cm
+      join public.conversations c on c.id=cm.conversation_id
+      where cm.user_id=new.id and cm.left_at is null and c.conversation_type='group'
+    loop
+      if v_member.role='owner' then
+        select cm.user_id into v_new_owner
+        from public.conversation_members cm
+        join public.profiles p on p.id=cm.user_id and p.is_deleted=false
+        where cm.conversation_id=v_member.conversation_id
+          and cm.left_at is null and cm.user_id<>new.id
+        order by cm.joined_at,cm.user_id limit 1;
+
+        if v_new_owner is null then
+          delete from public.conversations where id=v_member.conversation_id;
+          continue;
+        end if;
+        update public.conversation_members set role='owner'
+        where conversation_id=v_member.conversation_id and user_id=v_new_owner and left_at is null;
+        update public.conversations set created_by=v_new_owner where id=v_member.conversation_id;
+      end if;
+
+      update public.conversation_members set left_at=pg_catalog.now()
+      where conversation_id=v_member.conversation_id and user_id=new.id and left_at is null;
+      update public.conversations
+      set moderation_mode='protected',unrestricted_requested_by=null,unrestricted_requested_at=null
+      where id=v_member.conversation_id;
+      delete from public.conversation_moderation_consents where conversation_id=v_member.conversation_id;
+    end loop;
+  end if;
+  return new;
+end;
+$function$;
+revoke all on function private.handle_deleted_profile_group_memberships() from public, anon, authenticated;
+drop trigger if exists handle_deleted_profile_group_memberships on public.profiles;
+create trigger handle_deleted_profile_group_memberships
+  after update of is_deleted on public.profiles
+  for each row execute function private.handle_deleted_profile_group_memberships();
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname='supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname='supabase_realtime' and schemaname='public' and tablename='conversation_members'
+     ) then
+    alter publication supabase_realtime add table public.conversation_members;
+  end if;
+end
+$$;
+
+grant update on table public.conversations to service_role;
