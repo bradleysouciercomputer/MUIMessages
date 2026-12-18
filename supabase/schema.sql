@@ -1394,3 +1394,115 @@ update storage.buckets
 set allowed_mime_types = array['image/jpeg']::text[],
     file_size_limit = 5242880
 where id = 'avatars';
+
+
+-- Conversation-level moderation preferences.
+-- Every conversation starts Protected. An Unrestricted mode request is stored
+-- until the other participant explicitly accepts it.
+alter table public.conversations
+  add column if not exists moderation_mode text not null default 'protected',
+  add column if not exists unrestricted_requested_by uuid,
+  add column if not exists unrestricted_requested_at timestamptz;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.conversations'::regclass
+      and conname = 'conversations_moderation_mode_check'
+  ) then
+    alter table public.conversations
+      add constraint conversations_moderation_mode_check
+      check (moderation_mode in ('protected', 'unrestricted'));
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.conversations'::regclass
+      and conname = 'conversations_unrestricted_request_check'
+  ) then
+    alter table public.conversations
+      add constraint conversations_unrestricted_request_check
+      check (
+        (unrestricted_requested_by is null and unrestricted_requested_at is null)
+        or (
+          unrestricted_requested_by in (user_a, user_b)
+          and unrestricted_requested_at is not null
+          and moderation_mode = 'protected'
+        )
+      );
+  end if;
+end $$;
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'conversations'
+     ) then
+    alter publication supabase_realtime add table public.conversations;
+  end if;
+end $$;
+
+-- The Edge Functions call these restricted RPCs as service_role. They atomically
+-- verify that the chat mode still matches the one used for moderation.
+create or replace function public.insert_message_with_moderation_mode(
+  p_conversation_id uuid,
+  p_sender_id uuid,
+  p_body text,
+  p_image_path text,
+  p_image_content_type text,
+  p_expected_moderation_mode text
+)
+returns setof public.messages
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  return query
+  insert into public.messages (
+    conversation_id, sender_id, body, image_path, image_content_type
+  )
+  select
+    c.id, p_sender_id, p_body, p_image_path, p_image_content_type
+  from public.conversations c
+  where c.id = p_conversation_id
+    and c.moderation_mode = p_expected_moderation_mode
+    and (p_sender_id = c.user_a or p_sender_id = c.user_b)
+  returning *;
+end;
+$$;
+
+create or replace function public.update_message_with_moderation_mode(
+  p_message_id uuid,
+  p_sender_id uuid,
+  p_body text,
+  p_expected_moderation_mode text
+)
+returns setof public.messages
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  return query
+  update public.messages m
+  set body = p_body
+  from public.conversations c
+  where m.id = p_message_id
+    and m.sender_id = p_sender_id
+    and c.id = m.conversation_id
+    and c.moderation_mode = p_expected_moderation_mode
+    and (p_sender_id = c.user_a or p_sender_id = c.user_b)
+  returning m.*;
+end;
+$$;
+
+revoke all on function public.insert_message_with_moderation_mode(uuid, uuid, text, text, text, text) from public, anon, authenticated;
+revoke all on function public.update_message_with_moderation_mode(uuid, uuid, text, text) from public, anon, authenticated;
+grant execute on function public.insert_message_with_moderation_mode(uuid, uuid, text, text, text, text) to service_role;
+grant execute on function public.update_message_with_moderation_mode(uuid, uuid, text, text) to service_role;
