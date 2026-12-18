@@ -64,6 +64,33 @@ async function collectAvatarPaths(
   return paths;
 }
 
+
+async function collectOwnedGroupPhotos(
+  admin: ReturnType<typeof createClient>,
+  userId: string,
+): Promise<Array<{ id: string; photo_path: string }>> {
+  const { data: memberships, error: membershipError } = await admin
+    .from("conversation_members")
+    .select("conversation_id")
+    .eq("user_id", userId)
+    .eq("role", "owner")
+    .is("left_at", null);
+
+  if (membershipError) throw membershipError;
+  const groupIds = [...new Set((memberships || []).map((item) => item.conversation_id))];
+  if (!groupIds.length) return [];
+
+  const { data: groups, error: groupsError } = await admin
+    .from("conversations")
+    .select("id, photo_path")
+    .in("id", groupIds)
+    .eq("conversation_type", "group")
+    .not("photo_path", "is", null);
+
+  if (groupsError) throw groupsError;
+  return (groups || []) as Array<{ id: string; photo_path: string }>;
+}
+
 Deno.serve(async (request: Request) => {
   if (request.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -142,13 +169,46 @@ Deno.serve(async (request: Request) => {
       if (storageError) throw storageError;
     }
 
-    // A database BEFORE DELETE trigger removes profile details, blocks, and read
-    // receipts, marks the username row as deleted, and leaves conversations/messages.
-    // Auth deletion and its trigger run transactionally in Postgres.
+    // If deleting this account also deletes a group it owns (because no other
+    // active members remain), clean up that group's private photo afterward.
+    const ownedGroupPhotos = await collectOwnedGroupPhotos(admin, userResult.user.id);
+
+    // A database BEFORE DELETE trigger removes profile details, blocks, read
+    // receipts and group memberships, transfers ownership when needed, and
+    // deletes a group with no remaining members. Conversations/messages otherwise remain.
     const { error: deleteError } = await admin.auth.admin.deleteUser(userResult.user.id);
     if (deleteError) throw deleteError;
 
-    return jsonResponse(200, { success: true });
+    let groupPhotoCleanupWarning = false;
+    if (ownedGroupPhotos.length) {
+      const groupIds = ownedGroupPhotos.map((group) => group.id);
+      const { data: remainingGroups, error: remainingError } = await admin
+        .from("conversations")
+        .select("id")
+        .in("id", groupIds);
+      if (remainingError) {
+        console.error("Could not check deleted-account group photo cleanup", remainingError.message);
+        groupPhotoCleanupWarning = true;
+      } else {
+        const remainingIds = new Set((remainingGroups || []).map((group) => group.id));
+        const orphanedPhotos = ownedGroupPhotos
+          .filter((group) => !remainingIds.has(group.id))
+          .map((group) => group.photo_path);
+        for (let index = 0; index < orphanedPhotos.length; index += 100) {
+          const batch = orphanedPhotos.slice(index, index + 100);
+          const { error: storageError } = await admin.storage.from("group-photos").remove(batch);
+          if (storageError) {
+            console.error("Could not clean up group photos after account deletion", storageError.message);
+            groupPhotoCleanupWarning = true;
+          }
+        }
+      }
+    }
+
+    return jsonResponse(200, {
+      success: true,
+      ...(groupPhotoCleanupWarning ? { cleanupWarning: "Your account was deleted, but a group photo file may need cleanup." } : {}),
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Account deletion failed.";
     return jsonResponse(500, { error: message });
